@@ -3,7 +3,7 @@
   <name>grasp_interfaces</name>
   <version>0.0.0</version>
   <description>Common interfaces for routing grasp execution.</description>
-  <maintainer email="jeho4557@gmail.com">user</maintainer>
+  <maintainer email="kr28284@naver.com">user</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
