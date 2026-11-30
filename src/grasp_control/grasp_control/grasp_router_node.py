@@ -1,7 +1,8 @@
-"""Route a grasp to OpenMANIPULATOR-X or the RB3 dummy adapter."""
+"""Route a grasp to OpenMANIPULATOR-X, UR5, or the RB3 dummy adapter."""
 
 import threading
 import time
+from collections import deque
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
@@ -18,21 +19,32 @@ class GraspRouterNode(Node):
     WAITING_POSE = 'WAITING_POSE'
     EXECUTING_OMX = 'EXECUTING_OPENMANIPULATOR'
     ROUTED_DUMMY = 'ROUTED_RB3_DUMMY'
+    ROUTED_UR5 = 'ROUTED_UR5'
 
     def __init__(self) -> None:
         super().__init__('grasp_router_node')
         self.declare_parameter('candidate_timeout_sec', 10.0)
         self.declare_parameter('enable_keyboard_menu', False)
+        self.declare_parameter('fallback_backend', 'rb3_dummy')
         self.candidate_timeout = float(
             self.get_parameter('candidate_timeout_sec').value
         )
         self.enable_keyboard_menu = bool(
             self.get_parameter('enable_keyboard_menu').value
         )
+        self.fallback_backend = str(
+            self.get_parameter('fallback_backend').value
+        ).strip().lower()
+        if self.fallback_backend not in ('rb3_dummy', 'ur5'):
+            raise ValueError(
+                'fallback_backend must be either rb3_dummy or ur5'
+            )
         self.lock = threading.Lock()
         self.state = self.IDLE
         self.waiting_since = 0.0
         self.latest_object_pose = None
+        self.object_pose_history = deque(maxlen=30)
+        self.current_class = ''
         self.active_candidate = None
 
         self.create_subscription(
@@ -66,6 +78,9 @@ class GraspRouterNode(Node):
             10,
         )
         self.create_subscription(
+            String, '/grasp/target_class', self.class_cb, 10
+        )
+        self.create_subscription(
             GraspExecutionResult,
             '/grasp/openmanipulator/result',
             self.openmanipulator_result_cb,
@@ -75,6 +90,12 @@ class GraspRouterNode(Node):
             GraspExecutionResult,
             '/grasp/rb3_dummy/result',
             self.dummy_result_cb,
+            10,
+        )
+        self.create_subscription(
+            GraspExecutionResult,
+            '/grasp/ur5/result',
+            self.ur5_result_cb,
             10,
         )
 
@@ -89,6 +110,9 @@ class GraspRouterNode(Node):
         )
         self.dummy_candidate_pub = self.create_publisher(
             GraspCandidate, '/grasp/rb3_dummy/candidate', 10
+        )
+        self.ur5_candidate_pub = self.create_publisher(
+            GraspCandidate, '/grasp/ur5/candidate', 10
         )
         self.home_pub = self.create_publisher(
             Bool, '/grasp/openmanipulator/home', 10
@@ -198,7 +222,9 @@ class GraspRouterNode(Node):
             return
         with self.lock:
             self.state = self.IDLE
-        self.publish_status('COMMAND: Cancelling current action and going HOME')
+        self.publish_status(
+            'COMMAND: Cancelling current action and going HOME'
+        )
         self.home_pub.publish(Bool(data=True))
 
     def pause_trigger_cb(self, msg: Bool) -> None:
@@ -233,11 +259,18 @@ class GraspRouterNode(Node):
         with self.lock:
             if self.state != self.WAITING_POSE:
                 return
+            object_pose = self._matching_object_pose(msg)
+            if object_pose is None:
+                self.get_logger().warn(
+                    'Desired grasp pose has no timestamp-matched object pose; '
+                    'candidate rejected.'
+                )
+                return
             self.state = self.EXECUTING_OMX
             candidate = GraspCandidate()
             candidate.header = msg.header
-            if self.latest_object_pose is not None:
-                candidate.object_pose = self.latest_object_pose
+            candidate.object_class = self.current_class
+            candidate.object_pose = object_pose
             candidate.grasp_pose = msg
             self.active_candidate = candidate
         self.publish_status(
@@ -248,6 +281,25 @@ class GraspRouterNode(Node):
     def object_pose_cb(self, msg: PoseStamped) -> None:
         with self.lock:
             self.latest_object_pose = msg
+            self.object_pose_history.append(msg)
+
+    def class_cb(self, msg: String) -> None:
+        with self.lock:
+            self.current_class = msg.data.strip().lower()
+
+    def _matching_object_pose(self, grasp_pose: PoseStamped):
+        stamp = (
+            grasp_pose.header.stamp.sec,
+            grasp_pose.header.stamp.nanosec,
+        )
+        for object_pose in reversed(self.object_pose_history):
+            object_stamp = (
+                object_pose.header.stamp.sec,
+                object_pose.header.stamp.nanosec,
+            )
+            if object_stamp == stamp:
+                return object_pose
+        return None
 
     def openmanipulator_result_cb(
         self,
@@ -260,21 +312,29 @@ class GraspRouterNode(Node):
                 self.state = self.IDLE
                 route_dummy = False
             else:
-                self.state = self.ROUTED_DUMMY
-                route_dummy = True
+                route_dummy = self.fallback_backend == 'rb3_dummy'
+                self.state = (
+                    self.ROUTED_DUMMY if route_dummy else self.ROUTED_UR5
+                )
 
         residual_deg = msg.orientation_residual_rad * 180.0 / 3.141592653589793
-        if route_dummy:
+        if not msg.feasible:
+            backend_label = (
+                'RB3-730 dummy' if route_dummy else 'UR5e simulation'
+            )
             self.publish_status(
                 'NO: OpenMANIPULATOR-X infeasible '
                 f'(orientation residual={residual_deg:.1f} deg). '
-                'Routing to RB3-730 dummy.'
+                f'Routing to {backend_label}.'
             )
             with self.lock:
                 candidate = self.active_candidate
-            if candidate is not None:
+            if candidate is not None and route_dummy:
                 self.dummy_candidate_pub.publish(candidate)
-            self.dummy_execute_pub.publish(msg.desired_pose)
+            elif candidate is not None:
+                self.ur5_candidate_pub.publish(candidate)
+            if route_dummy:
+                self.dummy_execute_pub.publish(msg.desired_pose)
             return
 
         if msg.success:
@@ -293,6 +353,23 @@ class GraspRouterNode(Node):
             'RB3_DUMMY: Desired 6D grasp pose received; '
             'no simulation or physical motion was executed.'
         )
+
+    def ur5_result_cb(self, msg: GraspExecutionResult) -> None:
+        """Finish a routed UR5 plan or execution without duplicate routing."""
+        with self.lock:
+            if self.state != self.ROUTED_UR5:
+                return
+            self.state = self.IDLE
+        if msg.success:
+            self.publish_status(f'UR5: Grasp execution succeeded: {msg.message}')
+        elif msg.executed:
+            self.publish_status(f'UR5: Grasp execution failed: {msg.message}')
+        elif msg.feasible:
+            self.publish_status(
+                f'UR5: Feasible planning-only grasp selected: {msg.message}'
+            )
+        else:
+            self.publish_status(f'UR5: No feasible grasp plan: {msg.message}')
 
     def timeout_cb(self) -> None:
         with self.lock:

@@ -58,3 +58,5 @@ grasp_router_node:
   ros__parameters:
     candidate_timeout_sec: 10.0
     enable_keyboard_menu: true
+    # Select where OpenMANIPULATOR-X-infeasible requests are sent.
+    fallback_backend: rb3_dummy

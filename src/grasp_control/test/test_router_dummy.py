@@ -158,6 +158,61 @@ def test_manual_control_triggers_are_forwarded(ros_graph):
     assert router.state == router.IDLE
 
 
+def test_infeasible_result_can_route_to_ur5_without_dummy(ros_graph):
+    router, _dummy, probe = ros_graph
+    ur5_candidates = []
+    probe.create_subscription(
+        GraspCandidate,
+        '/grasp/ur5/candidate',
+        ur5_candidates.append,
+        10,
+    )
+    time.sleep(0.2)
+
+    candidate = GraspCandidate()
+    candidate.object_class = 'duplo'
+    candidate.object_pose.header.frame_id = 'base_link'
+    candidate.object_pose.pose.orientation.w = 1.0
+    candidate.grasp_pose.header.frame_id = 'base_link'
+    candidate.grasp_pose.pose.orientation.w = 1.0
+    router.fallback_backend = 'ur5'
+    router.active_candidate = candidate
+    router.state = router.EXECUTING_OMX
+
+    result = GraspExecutionResult()
+    result.feasible = False
+    result.orientation_residual_rad = 0.5
+    result.message = 'test infeasible pose'
+    router.openmanipulator_result_cb(result)
+
+    assert wait_for(lambda: len(ur5_candidates) == 1)
+    assert ur5_candidates[0].object_class == 'duplo'
+    assert router.state == router.ROUTED_UR5
+
+    ur5_result = GraspExecutionResult()
+    ur5_result.feasible = True
+    ur5_result.message = 'candidate selected'
+    router.ur5_result_cb(ur5_result)
+    assert router.state == router.IDLE
+
+
+def test_candidate_rejects_timestamp_mismatched_object_pose(ros_graph):
+    router, _dummy, _probe = ros_graph
+    object_pose = PoseStamped()
+    object_pose.header.stamp.sec = 1
+    object_pose.pose.orientation.w = 1.0
+    grasp_pose = PoseStamped()
+    grasp_pose.header.stamp.sec = 2
+    grasp_pose.pose.orientation.w = 1.0
+
+    router.object_pose_cb(object_pose)
+    router.state = router.WAITING_POSE
+    router.candidate_cb(grasp_pose)
+
+    assert router.state == router.WAITING_POSE
+    assert router.active_candidate is None
+
+
 def test_keyboard_menu_lists_manual_controls():
     terminal = StringIO()
 

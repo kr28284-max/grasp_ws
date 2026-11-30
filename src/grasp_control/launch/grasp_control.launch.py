@@ -20,6 +20,11 @@ def generate_launch_description():
         default_value=default_config,
         description='Grasp controller parameter YAML file',
     )
+    backend_argument = DeclareLaunchArgument(
+        'fallback_backend',
+        default_value='rb3_dummy',
+        description='Fallback backend: rb3_dummy or ur5',
+    )
     controller_node = Node(
         package='grasp_control',
         executable='control_node',
@@ -32,7 +37,10 @@ def generate_launch_description():
         executable='grasp_router_node',
         name='grasp_router_node',
         output='screen',
-        parameters=[LaunchConfiguration('config_file')],
+        parameters=[
+            LaunchConfiguration('config_file'),
+            {'fallback_backend': LaunchConfiguration('fallback_backend')},
+        ],
     )
     dummy_node = Node(
         package='grasp_control',
@@ -42,6 +50,7 @@ def generate_launch_description():
     )
     return LaunchDescription([
         config_argument,
+        backend_argument,
         controller_node,
         router_node,
         dummy_node,

@@ -28,6 +28,10 @@ rpy = [0.0, 0.0, 0.0]
 
 ## Build
 
+The grasp router supports `fallback_backend:=rb3_dummy` (default) and
+`fallback_backend:=ur5`. Routed candidates include the object class and only
+pair object/grasp poses that share the same timestamp.
+
 ```bash
 cd /home/user/grasp_ws
 source /opt/ros/humble/setup.bash

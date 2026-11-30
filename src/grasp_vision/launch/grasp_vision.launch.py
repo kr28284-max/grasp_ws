@@ -17,6 +17,9 @@ def generate_launch_description():
     start_realsense = LaunchConfiguration('start_realsense')
     start_rviz = LaunchConfiguration('start_rviz')
     publish_camera_mount_tf = LaunchConfiguration('publish_camera_mount_tf')
+    camera_mount_parent_frame = LaunchConfiguration(
+        'camera_mount_parent_frame'
+    )
 
     arguments = [
         DeclareLaunchArgument('start_realsense', default_value='true'),
@@ -25,6 +28,17 @@ def generate_launch_description():
             'publish_camera_mount_tf',
             default_value='true',
             description='Publish end_effector_link to d435i_link static TF',
+        ),
+        DeclareLaunchArgument(
+            'camera_mount_parent_frame',
+            default_value='end_effector_link',
+            description='Calibrated parent frame of d435i_link',
+        ),
+        DeclareLaunchArgument(
+            'model_path',
+            default_value=(
+                '/home/kr28284/grasp_ws/weights/best_openvino_model'
+            ),
         ),
         DeclareLaunchArgument('camera_mount_x', default_value='-0.035'),
         DeclareLaunchArgument('camera_mount_y', default_value='0.0195'),
@@ -70,7 +84,7 @@ def generate_launch_description():
             '--roll', LaunchConfiguration('camera_mount_roll'),
             '--pitch', LaunchConfiguration('camera_mount_pitch'),
             '--yaw', LaunchConfiguration('camera_mount_yaw'),
-            '--frame-id', 'end_effector_link',
+            '--frame-id', camera_mount_parent_frame,
             '--child-frame-id', 'd435i_link',
         ],
     )
@@ -80,7 +94,9 @@ def generate_launch_description():
         executable='yolo_seg_node',
         name='yolo_seg_node',
         output='screen',
-        parameters=[config_path],
+        parameters=[config_path, {
+            'model_path': LaunchConfiguration('model_path'),
+        }],
     )
     pose_node = Node(
         package='grasp_vision',
