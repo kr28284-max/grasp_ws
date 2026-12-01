@@ -24,10 +24,14 @@ class GraspRouterNode(Node):
     def __init__(self) -> None:
         super().__init__('grasp_router_node')
         self.declare_parameter('candidate_timeout_sec', 10.0)
+        self.declare_parameter('candidate_pair_timeout_sec', 1.0)
         self.declare_parameter('enable_keyboard_menu', False)
         self.declare_parameter('fallback_backend', 'rb3_dummy')
         self.candidate_timeout = float(
             self.get_parameter('candidate_timeout_sec').value
+        )
+        self.candidate_pair_timeout = float(
+            self.get_parameter('candidate_pair_timeout_sec').value
         )
         self.enable_keyboard_menu = bool(
             self.get_parameter('enable_keyboard_menu').value
@@ -44,6 +48,8 @@ class GraspRouterNode(Node):
         self.waiting_since = 0.0
         self.latest_object_pose = None
         self.object_pose_history = deque(maxlen=30)
+        self.pending_grasp_pose = None
+        self.pending_grasp_since = 0.0
         self.current_class = ''
         self.active_candidate = None
 
@@ -208,6 +214,9 @@ class GraspRouterNode(Node):
                 )
                 return
             self.state = self.PREPARING
+            self.pending_grasp_pose = None
+            self.pending_grasp_since = 0.0
+            self.active_candidate = None
         self.publish_status('PREPARING: Requesting RECOGNITION pose')
         self.prepare_pub.publish(Bool(data=True))
 
@@ -222,6 +231,8 @@ class GraspRouterNode(Node):
             return
         with self.lock:
             self.state = self.IDLE
+            self.pending_grasp_pose = None
+            self.pending_grasp_since = 0.0
         self.publish_status(
             'COMMAND: Cancelling current action and going HOME'
         )
@@ -232,6 +243,8 @@ class GraspRouterNode(Node):
             return
         with self.lock:
             self.state = self.IDLE
+            self.pending_grasp_pose = None
+            self.pending_grasp_since = 0.0
         self.publish_status('COMMAND: Pausing at the current position')
         self.pause_pub.publish(Bool(data=True))
 
@@ -245,6 +258,8 @@ class GraspRouterNode(Node):
             else:
                 self.state = self.WAITING_POSE
                 self.waiting_since = time.monotonic()
+                self.pending_grasp_pose = None
+                self.pending_grasp_since = 0.0
                 failed = False
         if failed:
             self.publish_status(
@@ -261,45 +276,74 @@ class GraspRouterNode(Node):
                 return
             object_pose = self._matching_object_pose(msg)
             if object_pose is None:
-                self.get_logger().warn(
-                    'Desired grasp pose has no timestamp-matched object pose; '
-                    'candidate rejected.'
+                self.pending_grasp_pose = msg
+                self.pending_grasp_since = time.monotonic()
+                self.get_logger().info(
+                    'Desired grasp pose arrived before its timestamp-matched '
+                    f'object pose; waiting up to '
+                    f'{self.candidate_pair_timeout:.1f} s.'
                 )
                 return
-            self.state = self.EXECUTING_OMX
-            candidate = GraspCandidate()
-            candidate.header = msg.header
-            candidate.object_class = self.current_class
-            candidate.object_pose = object_pose
-            candidate.grasp_pose = msg
-            self.active_candidate = candidate
+            self._activate_candidate_locked(msg, object_pose)
+        self._publish_openmanipulator_candidate(msg)
+
+    def _activate_candidate_locked(
+        self, grasp_pose: PoseStamped, object_pose: PoseStamped
+    ) -> None:
+        """Pair one camera frame and mark it ready for OMX execution."""
+        self.state = self.EXECUTING_OMX
+        self.pending_grasp_pose = None
+        self.pending_grasp_since = 0.0
+        candidate = GraspCandidate()
+        candidate.header = grasp_pose.header
+        candidate.object_class = self.current_class
+        candidate.object_pose = object_pose
+        candidate.grasp_pose = grasp_pose
+        self.active_candidate = candidate
+
+    def _publish_openmanipulator_candidate(
+        self, grasp_pose: PoseStamped
+    ) -> None:
         self.publish_status(
             'CHECKING: Sending desired 6D pose to OpenMANIPULATOR-X'
         )
-        self.openmanipulator_execute_pub.publish(msg)
+        self.openmanipulator_execute_pub.publish(grasp_pose)
 
     def object_pose_cb(self, msg: PoseStamped) -> None:
+        matched_grasp = None
         with self.lock:
             self.latest_object_pose = msg
             self.object_pose_history.append(msg)
+            if (
+                self.state == self.WAITING_POSE
+                and self.pending_grasp_pose is not None
+                and self._stamps_match(self.pending_grasp_pose, msg)
+            ):
+                matched_grasp = self.pending_grasp_pose
+                self._activate_candidate_locked(matched_grasp, msg)
+        if matched_grasp is not None:
+            self.get_logger().info(
+                'Timestamp-matched object pose arrived; resuming the '
+                'pending grasp candidate.'
+            )
+            self._publish_openmanipulator_candidate(matched_grasp)
 
     def class_cb(self, msg: String) -> None:
         with self.lock:
             self.current_class = msg.data.strip().lower()
 
     def _matching_object_pose(self, grasp_pose: PoseStamped):
-        stamp = (
-            grasp_pose.header.stamp.sec,
-            grasp_pose.header.stamp.nanosec,
-        )
         for object_pose in reversed(self.object_pose_history):
-            object_stamp = (
-                object_pose.header.stamp.sec,
-                object_pose.header.stamp.nanosec,
-            )
-            if object_stamp == stamp:
+            if self._stamps_match(grasp_pose, object_pose):
                 return object_pose
         return None
+
+    @staticmethod
+    def _stamps_match(first: PoseStamped, second: PoseStamped) -> bool:
+        return (
+            first.header.stamp.sec == second.header.stamp.sec
+            and first.header.stamp.nanosec == second.header.stamp.nanosec
+        )
 
     def openmanipulator_result_cb(
         self,
@@ -362,7 +406,9 @@ class GraspRouterNode(Node):
                 return
             self.state = self.IDLE
         if msg.success:
-            self.publish_status(f'UR5: Grasp execution succeeded: {msg.message}')
+            self.publish_status(
+                f'UR5: Grasp execution succeeded: {msg.message}'
+            )
         elif msg.executed:
             self.publish_status(f'UR5: Grasp execution failed: {msg.message}')
         elif msg.feasible:
@@ -373,12 +419,31 @@ class GraspRouterNode(Node):
             self.publish_status(f'UR5: No feasible grasp plan: {msg.message}')
 
     def timeout_cb(self) -> None:
+        expired_pair = False
         with self.lock:
             if self.state != self.WAITING_POSE:
                 return
-            if time.monotonic() - self.waiting_since < self.candidate_timeout:
-                return
-            self.state = self.IDLE
+            now = time.monotonic()
+            if (
+                self.pending_grasp_pose is not None
+                and now - self.pending_grasp_since
+                >= self.candidate_pair_timeout
+            ):
+                self.pending_grasp_pose = None
+                self.pending_grasp_since = 0.0
+                expired_pair = True
+            if now - self.waiting_since < self.candidate_timeout:
+                timed_out = False
+            else:
+                self.state = self.IDLE
+                timed_out = True
+        if expired_pair:
+            self.get_logger().warn(
+                'Pending grasp pose expired without a timestamp-matched '
+                'object pose; waiting for the next stable candidate.'
+            )
+        if not timed_out:
+            return
         self.publish_status('ERROR: Stable grasp-pose wait timed out')
         self.home_pub.publish(Bool(data=True))
 

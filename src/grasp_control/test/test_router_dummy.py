@@ -124,7 +124,9 @@ def test_infeasible_openmanipulator_result_routes_to_dummy(ros_graph):
 
     assert wait_for(lambda: len(dummy_results) == 1)
     assert wait_for(lambda: len(dummy_candidates) == 1)
-    assert dummy_candidates[0].object_pose.pose.position.x == pytest.approx(0.25)
+    assert dummy_candidates[
+        0
+    ].object_pose.pose.position.x == pytest.approx(0.25)
     assert dummy_candidates[0].grasp_pose.header.frame_id == 'base_link'
     assert dummy_results[0].robot_name == 'rb3_730_dummy'
     assert not dummy_results[0].executed
@@ -211,6 +213,42 @@ def test_candidate_rejects_timestamp_mismatched_object_pose(ros_graph):
 
     assert router.state == router.WAITING_POSE
     assert router.active_candidate is None
+    assert router.pending_grasp_pose is grasp_pose
+
+
+def test_candidate_waits_for_delayed_matching_object_pose(ros_graph):
+    router, _dummy, probe = ros_graph
+    execute_messages = []
+    probe.create_subscription(
+        PoseStamped,
+        '/grasp/openmanipulator/execute',
+        execute_messages.append,
+        10,
+    )
+    time.sleep(0.2)
+
+    grasp_pose = PoseStamped()
+    grasp_pose.header.stamp.sec = 12
+    grasp_pose.header.stamp.nanosec = 34
+    grasp_pose.pose.orientation.w = 1.0
+    object_pose = PoseStamped()
+    object_pose.header.stamp.sec = 12
+    object_pose.header.stamp.nanosec = 34
+    object_pose.pose.position.x = 0.23
+    object_pose.pose.orientation.w = 1.0
+
+    router.state = router.WAITING_POSE
+    router.candidate_cb(grasp_pose)
+    assert router.state == router.WAITING_POSE
+    assert router.pending_grasp_pose is grasp_pose
+
+    router.object_pose_cb(object_pose)
+
+    assert wait_for(lambda: len(execute_messages) == 1)
+    assert router.state == router.EXECUTING_OMX
+    assert router.pending_grasp_pose is None
+    actual_x = router.active_candidate.object_pose.pose.position.x
+    assert actual_x == pytest.approx(0.23)
 
 
 def test_keyboard_menu_lists_manual_controls():

@@ -5,17 +5,22 @@ grasp_control_node:
     end_effector_link: end_effector_link
 
     # Verified on the EATED TurtleBot3 + OpenMANIPULATOR-X hardware.
-    home_on_startup: true
+    home_on_startup: false
+    start_in_recognition_pose: true
     home_pose_deg: [0.0, -101.0, 53.0, 70.0]
     recognition_pose_deg: [0.0, -19.0, 0.0, 75.0]
     cargo_pose_deg: [-73.0, -30.0, 38.0, -10.0]
     joint_motion_duration_sec: 3.0
-    recognition_settle_sec: 0.5
+    # Let the arm-mounted camera and depth pipeline settle before clearing
+    # cached poses and collecting the five fresh stability samples.
+    recognition_settle_sec: 2.0
 
     gripper_open_position: 0.019
     gripper_closed_position: -0.010
     gripper_max_effort: 0.2
     grasp_position_threshold: -0.008
+    # This gripper reports reached_goal even when the Duplo is visibly held.
+    require_grasp_confirmation: false
 
     # The PCA grasp point differs from EATED's bounding-box center, so the old
     # +2 cm X calibration is intentionally not copied.
@@ -56,7 +61,10 @@ grasp_control_node:
 
 grasp_router_node:
   ros__parameters:
-    candidate_timeout_sec: 10.0
+    # Vision runs near 1 Hz and needs five stable samples after RECOGNITION.
+    candidate_timeout_sec: 20.0
+    # Preserve exact frame pairing while allowing cross-topic arrival reorder.
+    candidate_pair_timeout_sec: 1.0
     enable_keyboard_menu: true
     # Select where OpenMANIPULATOR-X-infeasible requests are sent.
     fallback_backend: rb3_dummy

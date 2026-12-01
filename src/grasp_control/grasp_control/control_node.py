@@ -77,6 +77,7 @@ class GraspControlNode(Node):
         self.stable_pose_time = 0.0
         self.pose_samples = deque(maxlen=self.stable_sample_count)
         self.current_joint_positions: Optional[list[float]] = None
+        self.pose_collection_enabled = False
         self.is_busy = False
         self.home_pending = False
         self.interrupt_mode: Optional[str] = None
@@ -197,7 +198,15 @@ class GraspControlNode(Node):
         self.get_logger().info(
             'TurtleBot3 OpenMANIPULATOR-X grasp controller initialized.'
         )
-        if self.home_on_startup:
+        if self.start_in_recognition_pose:
+            with self.state_lock:
+                self.is_busy = True
+            threading.Thread(
+                target=self._startup_recognition,
+                name='startup-recognition',
+                daemon=True,
+            ).start()
+        elif self.home_on_startup:
             with self.state_lock:
                 self.is_busy = True
             threading.Thread(
@@ -213,6 +222,7 @@ class GraspControlNode(Node):
         self.declare_parameter('move_group_name', 'arm')
         self.declare_parameter('end_effector_link', 'end_effector_link')
         self.declare_parameter('home_on_startup', True)
+        self.declare_parameter('start_in_recognition_pose', False)
         self.declare_parameter('home_pose_deg', [0.0, -101.0, 53.0, 70.0])
         self.declare_parameter(
             'recognition_pose_deg', [0.0, -19.0, 0.0, 75.0]
@@ -226,6 +236,7 @@ class GraspControlNode(Node):
         self.declare_parameter('gripper_closed_position', -0.010)
         self.declare_parameter('gripper_max_effort', 0.2)
         self.declare_parameter('grasp_position_threshold', -0.008)
+        self.declare_parameter('require_grasp_confirmation', True)
         self.declare_parameter('pick_calibration_xyz_m', [0.0, 0.0, 0.0])
         self.declare_parameter('pregrasp_offset_xyz_m', [0.0, 0.0, 0.05])
         self.declare_parameter('retreat_offset_z_m', 0.15)
@@ -270,6 +281,9 @@ class GraspControlNode(Node):
         self.move_group_name = str(value('move_group_name'))
         self.end_effector_link = str(value('end_effector_link'))
         self.home_on_startup = bool(value('home_on_startup'))
+        self.start_in_recognition_pose = bool(
+            value('start_in_recognition_pose')
+        )
         self.home_pose = self._degrees_pose(value('home_pose_deg'))
         self.recognition_pose = self._degrees_pose(value('recognition_pose_deg'))
         self.cargo_pose = self._degrees_pose(value('cargo_pose_deg'))
@@ -280,6 +294,9 @@ class GraspControlNode(Node):
         self.gripper_effort = float(value('gripper_max_effort'))
         self.grasp_position_threshold = float(
             value('grasp_position_threshold')
+        )
+        self.require_grasp_confirmation = bool(
+            value('require_grasp_confirmation')
         )
         self.pick_calibration = self._xyz(value('pick_calibration_xyz_m'))
         self.pregrasp_offset = self._xyz(value('pregrasp_offset_xyz_m'))
@@ -470,6 +487,8 @@ class GraspControlNode(Node):
         quaternion /= quaternion_norm
 
         with self.pose_condition:
+            if not self.pose_collection_enabled:
+                return
             self.latest_base_pose = pose
             self.pose_samples.append((point, quaternion))
             if len(self.pose_samples) < self.stable_sample_count:
@@ -501,6 +520,7 @@ class GraspControlNode(Node):
             stable.pose.orientation.w = float(orientation[3])
             self.stable_base_pose = stable
             self.stable_pose_time = time.monotonic()
+            self.pose_collection_enabled = False
             self.pose_condition.notify_all()
             self.desired_pose_pub.publish(stable)
             self.pre_grasp_pub.publish(
@@ -526,6 +546,7 @@ class GraspControlNode(Node):
                 return
             self.interrupt_mode = None
             self.is_busy = True
+            self.pose_collection_enabled = False
         threading.Thread(
             target=self._prepare_for_candidate,
             name='prepare-recognition',
@@ -625,6 +646,24 @@ class GraspControlNode(Node):
         finally:
             self._release_busy()
 
+    def _startup_recognition(self) -> None:
+        try:
+            self.publish_status('STARTUP: Moving to RECOGNITION pose')
+            self._send_joint_pose(self.recognition_pose, 'RECOGNITION')
+            time.sleep(self.recognition_settle)
+            with self.pose_condition:
+                self._clear_pose_locked()
+                self.pose_collection_enabled = False
+            self.publish_status(
+                'IDLE: RECOGNITION reached; press 1 to collect a 6D pose'
+            )
+        except MotionInterrupted as exc:
+            self._publish_interrupted_status(exc.mode)
+        except Exception as exc:
+            self.publish_status(f'ERROR: Startup RECOGNITION failed: {exc}')
+        finally:
+            self._release_busy()
+
     def _interrupt_and_home(self) -> None:
         self.publish_status('HOME: Cancelling active robot action')
         self._request_interrupt('home')
@@ -649,9 +688,19 @@ class GraspControlNode(Node):
 
     def _command_open_gripper(self) -> None:
         try:
+            with self.pose_condition:
+                self.pose_collection_enabled = False
+                self._clear_pose_locked()
             self.publish_status('GRIPPER: Opening gripper')
             self._send_gripper(self.gripper_open, 'OPEN')
-            self.publish_status('IDLE: Gripper is open')
+            self.publish_status('RESET: Returning to RECOGNITION pose')
+            self._send_joint_pose(self.recognition_pose, 'RECOGNITION')
+            time.sleep(self.recognition_settle)
+            with self.pose_condition:
+                self._clear_pose_locked()
+            self.publish_status(
+                'IDLE: Gripper open at RECOGNITION; press 1 for next pick'
+            )
         except MotionInterrupted as exc:
             self._publish_interrupted_status(exc.mode)
         except Exception as exc:
@@ -663,11 +712,17 @@ class GraspControlNode(Node):
         ready = False
         try:
             self.publish_status('PREPARE: Moving to RECOGNITION pose')
-            self._send_joint_pose(self.recognition_pose, 'RECOGNITION')
-            time.sleep(self.recognition_settle)
+            if not self._joint_pose_is_near(self.recognition_pose):
+                self._send_joint_pose(self.recognition_pose, 'RECOGNITION')
+                time.sleep(self.recognition_settle)
+            else:
+                self.publish_status(
+                    'PREPARE: Already at RECOGNITION; starting fresh samples'
+                )
             self._check_interrupted()
             with self.pose_condition:
                 self._clear_pose_locked()
+                self.pose_collection_enabled = True
             ready = True
             self.publish_status(
                 'READY: RECOGNITION reached; collecting fresh pose samples'
@@ -719,14 +774,13 @@ class GraspControlNode(Node):
                 table_normal,
                 self.grasp_tilt_candidates,
             )
-            valid_plans = []
+            selected_plan = None
             attempted_candidates = 0
             for target_tilt, candidates in orientation_levels:
                 self.publish_status(
                     'CHECK: Searching PRE-GRASP at '
                     f'{target_tilt:.0f} deg tilt from vertical'
                 )
-                level_plans = []
                 for label, orientation in candidates:
                     attempted_candidates += 1
                     candidate_pick = self._pose_with_orientation(
@@ -832,7 +886,7 @@ class GraspControlNode(Node):
                         f'{label} CARTESIAN PICK FINAL FK',
                         pick_command_pose,
                     )
-                    level_plans.append((
+                    selected_plan = (
                         actual_tilt,
                         pick_residual,
                         target_tilt,
@@ -843,10 +897,17 @@ class GraspControlNode(Node):
                         orientation,
                         pick_trajectory,
                         pick_command_pose,
-                    ))
-                valid_plans.extend(level_plans)
+                    )
+                    self.get_logger().info(
+                        f'{label} is the first complete PRE-GRASP and '
+                        'Cartesian PICK candidate; skipping all remaining '
+                        'tilt, branch, and symmetry candidates.'
+                    )
+                    break
+                if selected_plan is not None:
+                    break
 
-            if not valid_plans:
+            if selected_plan is None:
                 raise ValueError(
                     'no absolute-tilt candidate passed complete PRE-GRASP '
                     f'and Cartesian PICK checks ({attempted_candidates} attempted)'
@@ -863,12 +924,7 @@ class GraspControlNode(Node):
                 selected_orientation,
                 pick_trajectory,
                 command_pose,
-            ) = min(
-                valid_plans,
-                key=lambda candidate: (
-                    candidate[0], candidate[1], candidate[2]
-                ),
-            )
+            ) = selected_plan
             self.publish_status(
                 f'CHECK: Selected PRE-GRASP {selected_label}, '
                 f'target tilt={selected_target_tilt:.1f} deg, '
@@ -1408,6 +1464,18 @@ class GraspControlNode(Node):
                 f'{response.result.error_string or response.result.error_code}'
             )
 
+    def _joint_pose_is_near(
+        self, positions: Sequence[float], tolerance_deg: float = 3.0
+    ) -> bool:
+        with self.state_lock:
+            current = self.current_joint_positions
+            if current is None:
+                return False
+            return all(
+                abs(actual - target) <= math.radians(tolerance_deg)
+                for actual, target in zip(current, positions)
+            )
+
     def _send_gripper(
         self,
         position: float,
@@ -1432,7 +1500,16 @@ class GraspControlNode(Node):
                 )
                 return
             if result.reached_goal:
-                raise RuntimeError('gripper fully closed; no object was detected')
+                if self.require_grasp_confirmation:
+                    raise RuntimeError(
+                        'gripper fully closed; no object was detected'
+                    )
+                self.get_logger().warn(
+                    'Gripper reported reached_goal without a stall; '
+                    'continuing LIFT/CARGO because grasp confirmation is '
+                    'disabled.'
+                )
+                return
             raise RuntimeError(
                 f'grasp not confirmed: position={result.position:.4f}, '
                 f'stalled={result.stalled}'

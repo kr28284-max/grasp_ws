@@ -37,7 +37,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'model_path',
             default_value=(
-                '/home/kr28284/grasp_ws/weights/best_openvino_model'
+                '/home/user/grasp_ws/weights/best_openvino_model'
             ),
         ),
         DeclareLaunchArgument('camera_mount_x', default_value='-0.035'),

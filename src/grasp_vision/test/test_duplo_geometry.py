@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 
 from grasp_vision.duplo_geometry import classify_duplo_placement
+from grasp_vision.duplo_geometry import dominant_plane_table_angle
 from grasp_vision.duplo_geometry import estimate_duplo_table_pose
+from grasp_vision.duplo_geometry import is_canonical_surface_angle
 
 
 DIMENSIONS = np.array([0.0631, 0.0310, 0.0231])
@@ -88,3 +90,57 @@ def test_placement_rejects_ambiguous_height():
     assert classify_duplo_placement(
         0.027, DIMENSIONS, tolerance=0.012, ambiguity_margin=0.002
     ) is None
+
+
+def test_dominant_plane_accepts_flat_surface_with_visible_side():
+    points = _flat_duplo_points(37.0, -0.006)
+
+    angle, ratio = dominant_plane_table_angle(
+        points, np.array([0.0, 0.0, 1.0])
+    )
+
+    assert angle < 5.0
+    assert ratio > 0.5
+    assert is_canonical_surface_angle(angle, 12.0)
+
+
+def test_dominant_plane_accepts_vertical_canonical_surface():
+    first, second = np.meshgrid(
+        np.linspace(-0.03, 0.03, 25),
+        np.linspace(0.0, 0.03, 20),
+    )
+    points = np.column_stack((
+        np.full(first.size, 0.2),
+        first.ravel(),
+        second.ravel(),
+    ))
+
+    angle, _ratio = dominant_plane_table_angle(
+        points, np.array([0.0, 0.0, 1.0])
+    )
+
+    assert angle == pytest.approx(90.0, abs=0.5)
+    assert is_canonical_surface_angle(angle, 12.0)
+
+
+def test_dominant_plane_rejects_intermediate_lean_angle():
+    rng = np.random.default_rng(23)
+    angle = math.radians(35.0)
+    long_axis = np.array([1.0, 0.0, 0.0])
+    short_axis = np.array([0.0, math.cos(angle), -math.sin(angle)])
+    center = np.array([0.2, 0.0, 0.03])
+    long_samples = rng.uniform(-0.03, 0.03, 600)
+    short_samples = rng.uniform(-0.015, 0.015, 600)
+    points = (
+        center
+        + long_samples[:, None] * long_axis
+        + short_samples[:, None] * short_axis
+    )
+
+    measured, ratio = dominant_plane_table_angle(
+        points, np.array([0.0, 0.0, 1.0])
+    )
+
+    assert measured == pytest.approx(35.0, abs=0.5)
+    assert ratio > 0.95
+    assert not is_canonical_surface_angle(measured, 12.0)

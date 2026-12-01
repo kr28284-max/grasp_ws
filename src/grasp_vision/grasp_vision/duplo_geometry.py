@@ -20,6 +20,61 @@ class DuploTablePose:
     vertical_dimension: float
 
 
+def dominant_plane_table_angle(
+    points,
+    table_normal,
+    distance_threshold: float = 0.0025,
+    max_trials: int = 120,
+):
+    """Return the dominant surface angle to the table normal and its ratio."""
+    samples = np.asarray(points, dtype=np.float64)
+    samples = samples[np.isfinite(samples).all(axis=1)]
+    normal = np.asarray(table_normal, dtype=np.float64)
+    normal_norm = float(np.linalg.norm(normal))
+    if len(samples) < 3 or normal_norm < 1e-9:
+        return None
+    normal /= normal_norm
+
+    rng = np.random.default_rng(17)
+    best_inliers = None
+    best_count = 0
+    for _ in range(max_trials):
+        indices = rng.choice(len(samples), size=3, replace=False)
+        first, second, third = samples[indices]
+        candidate = np.cross(second - first, third - first)
+        candidate_norm = float(np.linalg.norm(candidate))
+        if candidate_norm < 1e-9:
+            continue
+        candidate /= candidate_norm
+        distances = np.abs((samples - first) @ candidate)
+        inliers = distances <= distance_threshold
+        count = int(np.count_nonzero(inliers))
+        if count > best_count:
+            best_count = count
+            best_inliers = inliers
+
+    if best_inliers is None or best_count < 3:
+        return None
+    plane_points = samples[best_inliers]
+    covariance = np.cov(
+        plane_points - np.mean(plane_points, axis=0), rowvar=False
+    )
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    plane_normal = eigenvectors[:, int(np.argmin(eigenvalues))]
+    cosine = abs(float(np.clip(
+        np.dot(plane_normal, normal), -1.0, 1.0
+    )))
+    angle_degrees = float(np.degrees(np.arccos(cosine)))
+    return angle_degrees, best_count / len(samples)
+
+
+def is_canonical_surface_angle(
+    angle_degrees: float, tolerance_degrees: float
+) -> bool:
+    """Accept surfaces parallel or perpendicular to the table normal."""
+    return min(angle_degrees, abs(90.0 - angle_degrees)) <= tolerance_degrees
+
+
 def _planar_rectangle(points_xy: np.ndarray):
     """Estimate robust center and principal rectangle axes in table XY."""
     # A vertical side produces many 3D samples at almost identical XY. Collapse

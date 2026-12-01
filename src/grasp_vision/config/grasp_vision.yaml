@@ -41,6 +41,10 @@ pose_estimation_node:
     # Preserve arbitrary supported/leaning poses when the observed height is
     # between the canonical flat, side, and end placements.
     allow_tilted_duplo_fallback: true
+    # Canonical surfaces must be near parallel or perpendicular to the table.
+    # Intermediate dominant-plane angles retain the measured PCA pose.
+    duplo_canonical_surface_tolerance_deg: 12.0
+    duplo_surface_plane_distance_m: 0.0025
     duplo_length: 0.0631
     duplo_width: 0.0310
     duplo_height: 0.0231

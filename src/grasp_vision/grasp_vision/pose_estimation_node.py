@@ -13,7 +13,9 @@ from grasp_interfaces.msg import TablePlane
 from visualization_msgs.msg import Marker, MarkerArray
 import tf2_ros
 
+from grasp_vision.duplo_geometry import dominant_plane_table_angle
 from grasp_vision.duplo_geometry import estimate_duplo_table_pose
+from grasp_vision.duplo_geometry import is_canonical_surface_angle
 from grasp_vision.table_geometry import transform_points
 
 
@@ -63,6 +65,10 @@ class PoseEstimationNode(Node):
         self.declare_parameter('duplo_height_tolerance', 0.012)
         self.declare_parameter('duplo_height_ambiguity_margin', 0.002)
         self.declare_parameter('allow_tilted_duplo_fallback', True)
+        self.declare_parameter(
+            'duplo_canonical_surface_tolerance_deg', 12.0
+        )
+        self.declare_parameter('duplo_surface_plane_distance_m', 0.0025)
         self.base_frame = str(self.get_parameter('base_frame').value)
         self.table_sync_slop = float(
             self.get_parameter('table_sync_slop_sec').value
@@ -76,6 +82,14 @@ class PoseEstimationNode(Node):
         )
         self.allow_tilted_duplo_fallback = bool(
             self.get_parameter('allow_tilted_duplo_fallback').value
+        )
+        self.duplo_canonical_surface_tolerance = float(
+            self.get_parameter(
+                'duplo_canonical_surface_tolerance_deg'
+            ).value
+        )
+        self.duplo_surface_plane_distance = float(
+            self.get_parameter('duplo_surface_plane_distance_m').value
         )
 
         # 실측 치수 (미터 단위)
@@ -281,6 +295,31 @@ class PoseEstimationNode(Node):
             self.duplo_height_tolerance,
             self.duplo_height_ambiguity_margin
         )
+        if result is not None:
+            alignment = dominant_plane_table_angle(
+                points_base,
+                normal,
+                distance_threshold=self.duplo_surface_plane_distance,
+            )
+            if alignment is None:
+                self.get_logger().warn(
+                    'Duplo canonical placement rejected because no dominant '
+                    'surface plane was found.',
+                    throttle_duration_sec=2.0,
+                )
+                return None
+            surface_angle, inlier_ratio = alignment
+            if not is_canonical_surface_angle(
+                surface_angle,
+                self.duplo_canonical_surface_tolerance,
+            ):
+                self.get_logger().warn(
+                    'Duplo canonical placement rejected: dominant surface '
+                    f'angle={surface_angle:.1f} deg, '
+                    f'inlier_ratio={inlier_ratio:.1%}; using tilted PCA.',
+                    throttle_duration_sec=2.0,
+                )
+                return None
         if result is None:
             self.get_logger().warn(
                 'Duplo placement is ambiguous: visible height does not match '
