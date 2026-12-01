@@ -21,7 +21,12 @@ from moveit_msgs.msg import (
     OrientationConstraint,
     PositionConstraint,
 )
-from moveit_msgs.srv import GetCartesianPath, GetPositionFK
+from moveit_msgs.srv import (
+    GetCartesianPath,
+    GetPositionFK,
+    GetPositionIK,
+    GetStateValidity,
+)
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
@@ -174,6 +179,14 @@ class GraspControlNode(Node):
         )
         self.compute_fk_client = self.create_client(
             GetPositionFK, '/compute_fk',
+            callback_group=self.callback_group,
+        )
+        self.compute_ik_client = self.create_client(
+            GetPositionIK, '/compute_ik',
+            callback_group=self.callback_group,
+        )
+        self.state_validity_client = self.create_client(
+            GetStateValidity, '/check_state_validity',
             callback_group=self.callback_group,
         )
         self.execute_trajectory_client = ActionClient(
@@ -680,6 +693,7 @@ class GraspControlNode(Node):
             self._log_object_pose_once(object_pose, table_plane)
             if table_plane is None:
                 raise ValueError('stable table plane is unavailable')
+            self._log_pose('RAW DESIRED GRASP', desired_pose)
             base_pick = self._offset_pose(
                 desired_pose, self.pick_calibration
             )
@@ -688,10 +702,21 @@ class GraspControlNode(Node):
                 base_pick, self.pregrasp_offset
             )
             self._validate_workspace(base_pregrasp)
-            orientation_levels = self._tilted_ee_orientation_levels(
+            self._log_pose('CALIBRATED PICK POSITION', base_pick)
+            self._log_pose('BASE-Z PRE-GRASP POSITION', base_pregrasp)
+            self.get_logger().info(
+                '[APPROACH MODE] PRE-GRASP uses the configured base_link '
+                f'offset {tuple(round(value, 4) for value in self.pregrasp_offset)}; '
+                'Cartesian PICK interpolates from that planned pose to PICK.'
+            )
+            table_normal = np.array([
+                table_plane.normal.x,
+                table_plane.normal.y,
+                table_plane.normal.z,
+            ], dtype=np.float64)
+            orientation_levels = self._absolute_tilt_ee_orientation_levels(
                 desired_pose.pose.orientation,
-                base_pregrasp.pose.position,
-                self.arm_base_xy,
+                table_normal,
                 self.grasp_tilt_candidates,
             )
             valid_plans = []
@@ -710,6 +735,17 @@ class GraspControlNode(Node):
                     candidate_pregrasp = self._pose_with_orientation(
                         base_pregrasp, orientation
                     )
+                    requested_tilt = self._table_relative_tilt(
+                        orientation, table_normal
+                    )
+                    self._log_pose(f'{label} PICK REQUEST', candidate_pick)
+                    self._log_pose(
+                        f'{label} PRE-GRASP REQUEST', candidate_pregrasp
+                    )
+                    self.get_logger().info(
+                        f'[{label}] requested absolute table tilt='
+                        f'{math.degrees(requested_tilt):.2f} deg'
+                    )
                     plan = self._move_group_pose(
                         candidate_pregrasp,
                         f'PRE-GRASP {label}',
@@ -721,6 +757,13 @@ class GraspControlNode(Node):
                     if plan is None:
                         continue
                     planned_pose = self._planned_command_pose(plan)
+                    self._log_trajectory_joints(
+                        f'{label} PRE-GRASP',
+                        plan.result.planned_trajectory,
+                    )
+                    self._log_pose(
+                        f'{label} PRE-GRASP PLANNED FK', planned_pose
+                    )
                     residual = self._orientation_error(
                         orientation, planned_pose.pose.orientation
                     )
@@ -757,71 +800,81 @@ class GraspControlNode(Node):
                         f'{math.degrees(closing_error):.1f} deg, '
                         f'FK residual={math.degrees(residual):.1f} deg'
                     )
+                    try:
+                        pick_trajectory = self._plan_cartesian_approach(
+                            plan,
+                            planned_pose,
+                            command_pick,
+                            label,
+                        )
+                    except ValueError as exc:
+                        self.get_logger().warn(
+                            f'{label} rejected after PRE-GRASP: {exc}'
+                        )
+                        continue
+                    pick_command_pose = self._planned_trajectory_pose(
+                        pick_trajectory
+                    )
+                    pick_residual = self._orientation_error(
+                        orientation, pick_command_pose.pose.orientation
+                    )
+                    if pick_residual > self.max_orientation_residual:
+                        self.get_logger().warn(
+                            f'{label} rejected after Cartesian PICK: FK '
+                            f'residual {math.degrees(pick_residual):.1f} deg '
+                            f'exceeds {math.degrees(self.max_orientation_residual):.1f} deg'
+                        )
+                        continue
+                    self._log_trajectory_joints(
+                        f'{label} CARTESIAN PICK', pick_trajectory
+                    )
+                    self._log_pose(
+                        f'{label} CARTESIAN PICK FINAL FK',
+                        pick_command_pose,
+                    )
                     level_plans.append((
                         actual_tilt,
-                        residual,
+                        pick_residual,
+                        target_tilt,
                         label,
                         plan,
                         planned_pose,
                         command_pick,
                         orientation,
+                        pick_trajectory,
+                        pick_command_pose,
                     ))
-                if level_plans:
-                    valid_plans = level_plans
-                    break
+                valid_plans.extend(level_plans)
 
             if not valid_plans:
                 raise ValueError(
-                    'no vertical or tilted PRE-GRASP candidate passed '
-                    f'{attempted_candidates} planning and safety checks'
+                    'no absolute-tilt candidate passed complete PRE-GRASP '
+                    f'and Cartesian PICK checks ({attempted_candidates} attempted)'
                 )
 
             (
                 selected_tilt,
                 orientation_residual,
+                selected_target_tilt,
                 selected_label,
                 pregrasp_plan,
                 pregrasp_command_pose,
                 pick,
                 selected_orientation,
-            ) = min(valid_plans, key=lambda candidate: (candidate[0], candidate[1]))
+                pick_trajectory,
+                command_pose,
+            ) = min(
+                valid_plans,
+                key=lambda candidate: (
+                    candidate[0], candidate[1], candidate[2]
+                ),
+            )
             self.publish_status(
                 f'CHECK: Selected PRE-GRASP {selected_label}, '
+                f'target tilt={selected_target_tilt:.1f} deg, '
                 f'tilt={math.degrees(selected_tilt):.1f} deg, '
                 f'FK residual={math.degrees(orientation_residual):.1f} deg'
             )
-            self.publish_status(
-                'CHECK: Planning Cartesian PICK approach without execution'
-            )
-            pick_trajectory = self._plan_cartesian_approach(
-                pregrasp_plan,
-                pregrasp_command_pose,
-                pick,
-            )
-
-            command_pose = self._planned_trajectory_pose(pick_trajectory)
-            orientation_residual = self._orientation_error(
-                selected_orientation, command_pose.pose.orientation
-            )
-            if orientation_residual > self.max_orientation_residual:
-                reason = (
-                    'planned 4DOF orientation exceeds the residual limit: '
-                    f'{math.degrees(orientation_residual):.1f} deg > '
-                    f'{math.degrees(self.max_orientation_residual):.1f} deg'
-                )
-                self.publish_status(f'INFEASIBLE: {reason}')
-                self._safe_return_home('INFEASIBLE')
-                self._publish_result(
-                    desired_pose,
-                    command_pose,
-                    feasible=False,
-                    executed=False,
-                    success=False,
-                    orientation_residual=orientation_residual,
-                    message=reason,
-                )
-                result_published = True
-                return
 
             self.publish_status('EXECUTE: Opening gripper')
             self._send_gripper(self.gripper_open, 'OPEN')
@@ -1024,6 +1077,46 @@ class GraspControlNode(Node):
         )))
         return 2.0 * math.acos(min(1.0, max(-1.0, dot)))
 
+    @classmethod
+    def _table_relative_tilt(cls, orientation, table_normal) -> float:
+        normal = np.asarray(table_normal, dtype=np.float64)
+        normal_norm = float(np.linalg.norm(normal))
+        if normal_norm < 1e-9:
+            raise ValueError('table normal is invalid')
+        normal /= normal_norm
+        if normal[2] < 0.0:
+            normal = -normal
+        approach = cls._quaternion_axes(orientation)[:, 0]
+        return math.acos(float(np.clip(
+            np.dot(approach, -normal), -1.0, 1.0
+        )))
+
+    def _log_pose(self, label: str, pose: PoseStamped) -> None:
+        orientation = pose.pose.orientation
+        roll, pitch, yaw = self._quaternion_to_rpy(orientation)
+        position = pose.pose.position
+        self.get_logger().info(
+            f'[{label}] frame={pose.header.frame_id}, '
+            f'xyz=({position.x:.6f}, {position.y:.6f}, {position.z:.6f}) m, '
+            f'q=({orientation.x:.7f}, {orientation.y:.7f}, '
+            f'{orientation.z:.7f}, {orientation.w:.7f}), '
+            f'rpy_deg=({math.degrees(roll):.3f}, '
+            f'{math.degrees(pitch):.3f}, {math.degrees(yaw):.3f})'
+        )
+
+    def _log_trajectory_joints(self, label: str, robot_trajectory) -> None:
+        trajectory = robot_trajectory.joint_trajectory
+        names = list(trajectory.joint_names)
+        for index, point in enumerate(trajectory.points):
+            values = ', '.join(
+                f'{name}={position:.6f}'
+                for name, position in zip(names, point.positions)
+            )
+            self.get_logger().info(
+                f'[{label} JOINTS {index + 1}/{len(trajectory.points)}] '
+                f'{values}'
+            )
+
     @staticmethod
     def _quaternion_product(first, second) -> Quaternion:
         """Return the Hamilton product of two normalized XYZW quaternions."""
@@ -1096,54 +1189,76 @@ class GraspControlNode(Node):
         ])
 
     @classmethod
-    def _tilted_ee_orientation_levels(
+    def _absolute_tilt_ee_orientation_levels(
         cls,
         grasp,
-        target_position,
-        arm_base_xy,
+        table_normal,
         tilt_angles,
     ):
-        """Generate increasingly tilted poses while preserving finger axis."""
-        vertical_candidates = cls._vision_grasp_to_ee_candidates(grasp)
-        radial = np.array([
-            target_position.x - float(arm_base_xy[0]),
-            target_position.y - float(arm_base_xy[1]),
-        ])
-        radial_norm = float(np.linalg.norm(radial))
-        if radial_norm > 1e-9:
-            radial /= radial_norm
+        """Generate both absolute table-relative tilts per grasp symmetry.
+
+        The vision grasp already contains the observed surface tilt.  Applying
+        another local rotation directly makes a label such as ``TILT 30`` a
+        relative rotation, not a 30-degree table-relative approach.  Solve for
+        the two local-Y rotations whose EE +X approach axis has the requested
+        absolute angle from the downward table normal instead.
+        """
+        normal = np.asarray(table_normal, dtype=np.float64)
+        normal_norm = float(np.linalg.norm(normal))
+        if normal_norm < 1e-9:
+            raise ValueError('table normal is invalid')
+        normal /= normal_norm
+        if normal[2] < 0.0:
+            normal = -normal
+        downward = -normal
+        base_candidates = cls._vision_grasp_to_ee_candidates(grasp)
 
         levels = []
         for tilt_degrees in tilt_angles:
             level = []
-            for symmetry, vertical in enumerate(vertical_candidates, start=1):
-                if abs(tilt_degrees) < 1e-9:
-                    orientation = vertical
-                else:
-                    alternatives = []
-                    for sign in (-1.0, 1.0):
-                        half_angle = math.radians(
-                            sign * tilt_degrees
-                        ) * 0.5
-                        local_tilt = Quaternion(
-                            x=0.0,
-                            y=math.sin(half_angle),
-                            z=0.0,
-                            w=math.cos(half_angle),
-                        )
-                        tilted = cls._quaternion_product(
-                            vertical, local_tilt
-                        )
-                        approach_xy = cls._quaternion_axes(tilted)[:2, 0]
-                        score = float(np.dot(approach_xy, radial))
-                        alternatives.append((score, tilted))
-                    orientation = max(
-                        alternatives, key=lambda item: item[0]
-                    )[1]
-                level.append((
-                    f'TILT {tilt_degrees:.0f} SYMMETRY {symmetry}',
-                    orientation,
-                ))
+            target_cosine = math.cos(math.radians(float(tilt_degrees)))
+            for symmetry, base in enumerate(base_candidates, start=1):
+                axes = cls._quaternion_axes(base)
+                approach = axes[:, 0]
+                local_z = axes[:, 2]
+                coefficient_cos = float(np.dot(approach, downward))
+                coefficient_sin = -float(np.dot(local_z, downward))
+                amplitude = math.hypot(
+                    coefficient_cos, coefficient_sin
+                )
+                if amplitude < 1e-9 or target_cosine > amplitude + 1e-9:
+                    continue
+                phase = math.atan2(coefficient_sin, coefficient_cos)
+                separation = math.acos(float(np.clip(
+                    target_cosine / amplitude, -1.0, 1.0
+                )))
+                deltas = [phase - separation, phase + separation]
+                unique_deltas = []
+                for delta in deltas:
+                    normalized = math.atan2(math.sin(delta), math.cos(delta))
+                    if any(
+                        abs(math.atan2(
+                            math.sin(normalized - previous),
+                            math.cos(normalized - previous),
+                        )) < 1e-7
+                        for previous in unique_deltas
+                    ):
+                        continue
+                    unique_deltas.append(normalized)
+                for branch, delta in enumerate(unique_deltas, start=1):
+                    half_angle = delta * 0.5
+                    local_tilt = Quaternion(
+                        x=0.0,
+                        y=math.sin(half_angle),
+                        z=0.0,
+                        w=math.cos(half_angle),
+                    )
+                    orientation = cls._quaternion_product(base, local_tilt)
+                    level.append((
+                        f'TILT {tilt_degrees:.0f} BRANCH {branch} '
+                        f'SYMMETRY {symmetry}',
+                        orientation,
+                    ))
             levels.append((float(tilt_degrees), level))
         return levels
 
@@ -1490,6 +1605,7 @@ class GraspControlNode(Node):
         pregrasp_plan,
         pregrasp_pose: PoseStamped,
         pick: PoseStamped,
+        candidate_label: str,
     ):
         """Plan a straight approach while preserving PRE-GRASP orientation."""
         deadline = time.monotonic() + self.server_timeout
@@ -1512,7 +1628,7 @@ class GraspControlNode(Node):
         request.avoid_collisions = True
         response = self._wait_future(
             self.cartesian_path_client.call_async(request),
-            'Cartesian PICK approach plan',
+            f'{candidate_label} Cartesian PICK approach plan',
             self.result_timeout,
         )
         fraction = float(response.fraction)
@@ -1522,14 +1638,164 @@ class GraspControlNode(Node):
             or fraction < 0.999
             or len(response.solution.joint_trajectory.points) < 2
         ):
+            partial = response.solution.joint_trajectory
+            if partial.points:
+                self._log_trajectory_joints(
+                    f'{candidate_label} PARTIAL CARTESIAN PICK',
+                    response.solution,
+                )
+                try:
+                    partial_pose = self._planned_trajectory_pose(
+                        response.solution
+                    )
+                    self._log_pose(
+                        f'{candidate_label} PARTIAL CARTESIAN LAST FK',
+                        partial_pose,
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    self.get_logger().warn(
+                        f'{candidate_label} partial-path FK unavailable: {exc}'
+                    )
+            diagnosis = self._diagnose_cartesian_failure(
+                pregrasp_plan,
+                pregrasp_pose,
+                pick,
+                response,
+                candidate_label,
+            )
             raise ValueError(
                 'MoveIt could not plan the complete Cartesian PICK approach: '
-                f'fraction={fraction:.3f}, error={response.error_code.val}'
+                f'fraction={fraction:.3f}, error={response.error_code.val}, '
+                f'diagnosis={diagnosis}'
             )
         self.get_logger().info(
-            f'Cartesian PICK approach planned: {fraction * 100.0:.1f}%'
+            f'{candidate_label} Cartesian PICK approach planned: '
+            f'{fraction * 100.0:.1f}%'
         )
         return response.solution
+
+    def _diagnose_cartesian_failure(
+        self,
+        pregrasp_plan,
+        pregrasp_pose: PoseStamped,
+        pick: PoseStamped,
+        response,
+        candidate_label: str,
+    ) -> str:
+        """Probe the estimated first point after a partial Cartesian path."""
+        start = np.array([
+            pregrasp_pose.pose.position.x,
+            pregrasp_pose.pose.position.y,
+            pregrasp_pose.pose.position.z,
+        ], dtype=np.float64)
+        end = np.array([
+            pick.pose.position.x,
+            pick.pose.position.y,
+            pick.pose.position.z,
+        ], dtype=np.float64)
+        distance = float(np.linalg.norm(end - start))
+        steps = max(1, int(math.ceil(distance / self.approach_step)))
+        fraction = min(1.0, max(0.0, float(response.fraction)))
+        completed_steps = min(steps, int(math.floor(fraction * steps + 1e-9)))
+        probe_step = min(steps, completed_steps + 1)
+        probe_fraction = probe_step / steps
+        probe_position = start + probe_fraction * (end - start)
+        probe = PoseStamped()
+        probe.header.frame_id = self.base_frame
+        probe.header.stamp = pick.header.stamp
+        probe.pose.position.x = float(probe_position[0])
+        probe.pose.position.y = float(probe_position[1])
+        probe.pose.position.z = float(probe_position[2])
+        probe.pose.orientation = copy.deepcopy(pregrasp_pose.pose.orientation)
+        self._log_pose(
+            f'{candidate_label} ESTIMATED FIRST-FAILURE PROBE '
+            f'{probe_step}/{steps}',
+            probe,
+        )
+
+        seed = self._planned_end_state(pregrasp_plan)
+        partial = response.solution.joint_trajectory
+        if partial.joint_names and partial.points:
+            positions = dict(zip(
+                seed.joint_state.name,
+                seed.joint_state.position,
+            ))
+            positions.update(zip(
+                partial.joint_names,
+                partial.points[-1].positions,
+            ))
+            seed.joint_state.name = list(positions)
+            seed.joint_state.position = list(positions.values())
+            seed.joint_state.velocity = []
+            seed.joint_state.effort = []
+
+        if not self.compute_ik_client.wait_for_service(timeout_sec=1.0):
+            return 'IK_DIAGNOSTIC_SERVICE_UNAVAILABLE'
+        ik_request = GetPositionIK.Request()
+        ik_request.ik_request.group_name = self.move_group_name
+        ik_request.ik_request.robot_state = copy.deepcopy(seed)
+        ik_request.ik_request.avoid_collisions = False
+        ik_request.ik_request.ik_link_name = self.end_effector_link
+        ik_request.ik_request.pose_stamped = probe
+        ik_request.ik_request.timeout = self._duration_message(0.2)
+        ik_response = self._wait_future(
+            self.compute_ik_client.call_async(ik_request),
+            f'{candidate_label} first-failure IK diagnosis',
+            self.result_timeout,
+        )
+        if ik_response.error_code.val != MoveItErrorCodes.SUCCESS:
+            code = int(ik_response.error_code.val)
+            if code == MoveItErrorCodes.NO_IK_SOLUTION:
+                return 'NO_IK_SOLUTION(-31): IK/reach/joint-bounds layer'
+            return f'IK_FAILED(error={code})'
+
+        if not self.state_validity_client.wait_for_service(timeout_sec=1.0):
+            return 'IK_OK; STATE_VALIDITY_SERVICE_UNAVAILABLE'
+        validity_request = GetStateValidity.Request()
+        validity_request.robot_state = copy.deepcopy(ik_response.solution)
+        validity_request.group_name = self.move_group_name
+        validity_response = self._wait_future(
+            self.state_validity_client.call_async(validity_request),
+            f'{candidate_label} first-failure state-validity diagnosis',
+            self.result_timeout,
+        )
+        if not validity_response.valid:
+            contacts = sorted({
+                f'{contact.contact_body_1}<->{contact.contact_body_2}'
+                for contact in validity_response.contacts
+            })
+            contact_text = ', '.join(contacts) if contacts else 'not reported'
+            return f'IK_OK; INVALID_STATE contacts=[{contact_text}]'
+
+        seed_positions = dict(zip(
+            seed.joint_state.name,
+            seed.joint_state.position,
+        ))
+        solution_positions = dict(zip(
+            ik_response.solution.joint_state.name,
+            ik_response.solution.joint_state.position,
+        ))
+        deltas = {
+            name: abs(float(solution_positions[name]) - float(seed_positions[name]))
+            for name in self.JOINT_NAMES
+            if name in solution_positions and name in seed_positions
+        }
+        if deltas:
+            max_joint, max_delta = max(deltas.items(), key=lambda item: item[1])
+            if max_delta > self.approach_joint_jump:
+                return (
+                    f'IK_OK; STATE_VALID; JOINT_JUMP {max_joint}='
+                    f'{max_delta:.6f} rad > {self.approach_joint_jump:.6f} rad'
+                )
+            delta_text = ', '.join(
+                f'{name}={delta:.6f}' for name, delta in deltas.items()
+            )
+        else:
+            delta_text = 'unavailable'
+        return (
+            'IK_OK; STATE_VALID; JOINT_JUMP_NOT_EXCEEDED '
+            f'deltas=[{delta_text}]; cause remains solver/discretization-specific'
+        )
 
     def _send_vertical_retreat(self) -> None:
         try:

@@ -3,7 +3,7 @@
 import math
 
 import pytest
-from geometry_msgs.msg import Point, PoseStamped, Quaternion
+from geometry_msgs.msg import PoseStamped, Quaternion
 
 from grasp_control.control_node import GraspControlNode
 
@@ -82,36 +82,32 @@ def test_example_grasp_matches_pick_after_axis_mapping_and_symmetry():
     assert math.degrees(min(residuals)) < 20.0
 
 
-def test_tilt_search_reaches_known_oblique_joint_orientation():
+def test_absolute_tilt_search_preserves_requested_table_angle_and_branches():
     vision = Quaternion(x=-0.6360, y=-0.7717, z=0.0029, w=0.0033)
-    known_oblique = Quaternion(
-        x=-0.04687605,
-        y=0.28012025,
-        z=0.1582509,
-        w=0.9456701,
-    )
-    levels = GraspControlNode._tilted_ee_orientation_levels(
+    levels = GraspControlNode._absolute_tilt_ee_orientation_levels(
         vision,
-        Point(x=0.219, y=0.119, z=0.104),
-        [-0.080, 0.0],
+        [0.0, 0.0, 1.0],
         [0.0, 30.0, 60.0, 70.0, 80.0],
     )
 
     assert [level[0] for level in levels] == [
         0.0, 30.0, 60.0, 70.0, 80.0
     ]
-    sixty_degree_candidates = levels[2][1]
-    errors = [
-        GraspControlNode._orientation_error(candidate, known_oblique)
-        for _, candidate in sixty_degree_candidates
-    ]
-    assert math.degrees(min(errors)) < 10.0
-
-    vertical_axes = GraspControlNode._quaternion_axes(levels[0][1][0][1])
-    tilted_axes = GraspControlNode._quaternion_axes(levels[-1][1][0][1])
-    assert abs(float(vertical_axes[:, 1] @ tilted_axes[:, 1])) == pytest.approx(
-        1.0
-    )
+    # Exact zero tilt is geometrically unavailable when the preserved finger
+    # closing axis is not parallel to the table, so that level is empty.
+    assert levels[0][1] == []
+    for target_tilt, candidates in levels[1:]:
+        assert len(candidates) == 4
+        assert {label.split(' BRANCH ')[1][0] for label, _ in candidates} == {
+            '1', '2'
+        }
+        for _label, candidate in candidates:
+            actual = GraspControlNode._table_relative_tilt(
+                candidate, [0.0, 0.0, 1.0]
+            )
+            assert math.degrees(actual) == pytest.approx(
+                target_tilt, abs=1e-6
+            )
 
 
 def test_quaternion_to_rpy_reports_expected_angles():

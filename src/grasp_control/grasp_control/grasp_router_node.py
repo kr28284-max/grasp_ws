@@ -324,7 +324,8 @@ class GraspRouterNode(Node):
             )
             self.publish_status(
                 'NO: OpenMANIPULATOR-X infeasible '
-                f'(orientation residual={residual_deg:.1f} deg). '
+                f'({msg.message}; orientation residual='
+                f'{residual_deg:.1f} deg). '
                 f'Routing to {backend_label}.'
             )
             with self.lock:
