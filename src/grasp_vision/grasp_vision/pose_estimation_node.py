@@ -62,6 +62,7 @@ class PoseEstimationNode(Node):
         self.declare_parameter('tf_timeout_sec', 0.15)
         self.declare_parameter('duplo_height_tolerance', 0.012)
         self.declare_parameter('duplo_height_ambiguity_margin', 0.002)
+        self.declare_parameter('allow_tilted_duplo_fallback', True)
         self.base_frame = str(self.get_parameter('base_frame').value)
         self.table_sync_slop = float(
             self.get_parameter('table_sync_slop_sec').value
@@ -72,6 +73,9 @@ class PoseEstimationNode(Node):
         )
         self.duplo_height_ambiguity_margin = float(
             self.get_parameter('duplo_height_ambiguity_margin').value
+        )
+        self.allow_tilted_duplo_fallback = bool(
+            self.get_parameter('allow_tilted_duplo_fallback').value
         )
 
         # 실측 치수 (미터 단위)
@@ -173,8 +177,23 @@ class PoseEstimationNode(Node):
                 return
             result = self.process_duplo_with_table(base_points, table_plane)
             if result is None:
-                self.clear_markers(msg.header)
-                return
+                if not self.allow_tilted_duplo_fallback:
+                    self.clear_markers(msg.header)
+                    return
+                # The table-referenced estimator intentionally accepts only
+                # the three canonical Duplo placements.  A supported or
+                # leaning block has an intermediate visible height, so retain
+                # its measured 3D surface orientation with the legacy PCA
+                # estimator instead of dropping the pose completely.
+                result = self.estimate_pose(
+                    base_points,
+                    self.current_class,
+                )
+                self.get_logger().warn(
+                    'Using tilted-Duplo PCA fallback because canonical '
+                    'table placement was ambiguous.',
+                    throttle_duration_sec=2.0,
+                )
             obj_pose, grasp_pose, box_dims = result
             output_header = Header()
             output_header.stamp = msg.header.stamp

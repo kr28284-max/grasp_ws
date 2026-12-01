@@ -38,6 +38,9 @@ pose_estimation_node:
     tf_timeout_sec: 0.15
     duplo_height_tolerance: 0.012
     duplo_height_ambiguity_margin: 0.002
+    # Preserve arbitrary supported/leaning poses when the observed height is
+    # between the canonical flat, side, and end placements.
+    allow_tilted_duplo_fallback: true
     duplo_length: 0.0631
     duplo_width: 0.0310
     duplo_height: 0.0231
