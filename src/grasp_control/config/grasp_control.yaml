@@ -65,6 +65,8 @@ grasp_router_node:
     candidate_timeout_sec: 20.0
     # Preserve exact frame pairing while allowing cross-topic arrival reorder.
     candidate_pair_timeout_sec: 1.0
+    # Wait for UR5 detach, OPEN, HOME, and Gazebo object removal.
+    reset_timeout_sec: 120.0
     enable_keyboard_menu: true
     # Select where OpenMANIPULATOR-X-infeasible requests are sent.
     fallback_backend: rb3_dummy

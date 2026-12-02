@@ -15,6 +15,7 @@ class GraspRouterNode(Node):
     """Coordinate preparation, feasibility routing, and fallback handling."""
 
     IDLE = 'IDLE'
+    RESETTING = 'RESETTING'
     PREPARING = 'PREPARING'
     WAITING_POSE = 'WAITING_POSE'
     EXECUTING_OMX = 'EXECUTING_OPENMANIPULATOR'
@@ -25,6 +26,7 @@ class GraspRouterNode(Node):
         super().__init__('grasp_router_node')
         self.declare_parameter('candidate_timeout_sec', 10.0)
         self.declare_parameter('candidate_pair_timeout_sec', 1.0)
+        self.declare_parameter('reset_timeout_sec', 120.0)
         self.declare_parameter('enable_keyboard_menu', False)
         self.declare_parameter('fallback_backend', 'rb3_dummy')
         self.candidate_timeout = float(
@@ -32,6 +34,9 @@ class GraspRouterNode(Node):
         )
         self.candidate_pair_timeout = float(
             self.get_parameter('candidate_pair_timeout_sec').value
+        )
+        self.reset_timeout = float(
+            self.get_parameter('reset_timeout_sec').value
         )
         self.enable_keyboard_menu = bool(
             self.get_parameter('enable_keyboard_menu').value
@@ -46,6 +51,7 @@ class GraspRouterNode(Node):
         self.lock = threading.Lock()
         self.state = self.IDLE
         self.waiting_since = 0.0
+        self.reset_since = 0.0
         self.latest_object_pose = None
         self.object_pose_history = deque(maxlen=30)
         self.pending_grasp_pose = None
@@ -104,6 +110,9 @@ class GraspRouterNode(Node):
             self.ur5_result_cb,
             10,
         )
+        self.create_subscription(
+            Bool, '/grasp/ur5/reset_done', self.ur5_reset_done_cb, 10
+        )
 
         self.prepare_pub = self.create_publisher(
             Bool, '/grasp/openmanipulator/prepare', 10
@@ -119,6 +128,9 @@ class GraspRouterNode(Node):
         )
         self.ur5_candidate_pub = self.create_publisher(
             GraspCandidate, '/grasp/ur5/candidate', 10
+        )
+        self.ur5_reset_pub = self.create_publisher(
+            Bool, '/grasp/ur5/reset', 10
         )
         self.home_pub = self.create_publisher(
             Bool, '/grasp/openmanipulator/home', 10
@@ -213,11 +225,36 @@ class GraspRouterNode(Node):
                     f'Router is {self.state}; execute trigger ignored.'
                 )
                 return
-            self.state = self.PREPARING
+            reset_ur5 = self.fallback_backend == 'ur5'
+            self.state = self.RESETTING if reset_ur5 else self.PREPARING
+            if reset_ur5:
+                self.reset_since = time.monotonic()
             self.pending_grasp_pose = None
             self.pending_grasp_since = 0.0
             self.active_candidate = None
+        if reset_ur5:
+            self.publish_status('RESETTING: Requesting UR5 safe initial state')
+            self.ur5_reset_pub.publish(Bool(data=True))
+            return
         self.publish_status('PREPARING: Requesting RECOGNITION pose')
+        self.prepare_pub.publish(Bool(data=True))
+
+    def ur5_reset_done_cb(self, msg: Bool) -> None:
+        with self.lock:
+            if self.state != self.RESETTING:
+                return
+            if msg.data:
+                self.state = self.PREPARING
+            else:
+                self.state = self.IDLE
+        if not msg.data:
+            self.publish_status(
+                'ERROR: UR5 reset failed; recognition remains blocked'
+            )
+            return
+        self.publish_status(
+            'PREPARING: UR5 reset complete; requesting RECOGNITION pose'
+        )
         self.prepare_pub.publish(Bool(data=True))
 
     def open_gripper_cb(self, msg: Bool) -> None:
@@ -421,10 +458,19 @@ class GraspRouterNode(Node):
     def timeout_cb(self) -> None:
         expired_pair = False
         with self.lock:
-            if self.state != self.WAITING_POSE:
-                return
             now = time.monotonic()
-            if (
+            if self.state == self.RESETTING:
+                if now - self.reset_since < self.reset_timeout:
+                    return
+                self.state = self.IDLE
+                reset_timed_out = True
+            else:
+                reset_timed_out = False
+            if reset_timed_out:
+                timed_out = False
+            elif self.state != self.WAITING_POSE:
+                return
+            elif (
                 self.pending_grasp_pose is not None
                 and now - self.pending_grasp_since
                 >= self.candidate_pair_timeout
@@ -432,11 +478,18 @@ class GraspRouterNode(Node):
                 self.pending_grasp_pose = None
                 self.pending_grasp_since = 0.0
                 expired_pair = True
-            if now - self.waiting_since < self.candidate_timeout:
+            if reset_timed_out:
+                pass
+            elif now - self.waiting_since < self.candidate_timeout:
                 timed_out = False
             else:
                 self.state = self.IDLE
                 timed_out = True
+        if reset_timed_out:
+            self.publish_status(
+                'ERROR: UR5 reset timed out; recognition remains blocked'
+            )
+            return
         if expired_pair:
             self.get_logger().warn(
                 'Pending grasp pose expired without a timestamp-matched '

@@ -160,6 +160,53 @@ def test_manual_control_triggers_are_forwarded(ros_graph):
     assert router.state == router.IDLE
 
 
+def test_failed_ur5_reset_blocks_recognition(ros_graph):
+    router, _dummy, probe = ros_graph
+    prepare_messages = []
+    probe.create_subscription(
+        Bool,
+        '/grasp/openmanipulator/prepare',
+        prepare_messages.append,
+        10,
+    )
+    time.sleep(0.2)
+
+    router.state = router.RESETTING
+    router.ur5_reset_done_cb(Bool(data=False))
+
+    assert router.state == router.IDLE
+    assert not prepare_messages
+
+
+def test_ur5_backend_resets_before_recognition(ros_graph):
+    router, _dummy, probe = ros_graph
+    reset_requests = []
+    prepare_messages = []
+    probe.create_subscription(
+        Bool, '/grasp/ur5/reset', reset_requests.append, 10
+    )
+    probe.create_subscription(
+        Bool,
+        '/grasp/openmanipulator/prepare',
+        prepare_messages.append,
+        10,
+    )
+    reset_done_pub = probe.create_publisher(
+        Bool, '/grasp/ur5/reset_done', 10
+    )
+    time.sleep(0.2)
+    router.fallback_backend = 'ur5'
+
+    router.trigger_cb(Bool(data=True))
+
+    assert wait_for(lambda: len(reset_requests) == 1)
+    assert router.state == router.RESETTING
+    assert not prepare_messages
+    reset_done_pub.publish(Bool(data=True))
+    assert wait_for(lambda: len(prepare_messages) == 1)
+    assert router.state == router.PREPARING
+
+
 def test_infeasible_result_can_route_to_ur5_without_dummy(ros_graph):
     router, _dummy, probe = ros_graph
     ur5_candidates = []
