@@ -75,6 +75,78 @@ def is_canonical_surface_angle(
     return min(angle_degrees, abs(90.0 - angle_degrees)) <= tolerance_degrees
 
 
+def canonical_surface_angle_error(angle_degrees: float) -> float:
+    """Return distance in degrees from a parallel/perpendicular surface."""
+    return min(abs(float(angle_degrees)), abs(90.0 - float(angle_degrees)))
+
+
+def pca_surface_table_angle(points, table_normal):
+    """Return the full-cloud PCA surface-normal angle to the table normal."""
+    samples = np.asarray(points, dtype=np.float64)
+    samples = samples[np.isfinite(samples).all(axis=1)]
+    normal = np.asarray(table_normal, dtype=np.float64)
+    normal_norm = float(np.linalg.norm(normal))
+    if len(samples) < 3 or normal_norm < 1e-9:
+        return None
+    covariance = np.cov(samples - np.mean(samples, axis=0), rowvar=False)
+    if not np.isfinite(covariance).all():
+        return None
+    _, eigenvectors = np.linalg.eigh(covariance)
+    surface_normal = eigenvectors[:, 0]
+    cosine = abs(float(np.clip(
+        np.dot(surface_normal, normal / normal_norm), -1.0, 1.0
+    )))
+    return float(np.degrees(np.arccos(cosine)))
+
+
+def orient_normal_toward_camera(normal, surface_center, camera_position):
+    """Orient a normal toward a camera expressed in the same frame."""
+    result = np.asarray(normal, dtype=np.float64).copy()
+    view = (
+        np.asarray(camera_position, dtype=np.float64)
+        - np.asarray(surface_center, dtype=np.float64)
+    )
+    if result.shape != (3,) or view.shape != (3,):
+        return None
+    normal_norm = float(np.linalg.norm(result))
+    view_norm = float(np.linalg.norm(view))
+    if (normal_norm < 1e-9 or view_norm < 1e-9
+            or not np.isfinite(result).all() or not np.isfinite(view).all()):
+        return None
+    result /= normal_norm
+    if np.dot(result, view) < 0.0:
+        result = -result
+    return result
+
+
+def visible_surface_box_center(
+    points, rotation, thickness: float, surface_percentile: float = 90.0
+):
+    """Estimate a box center from its camera-facing surface and known depth."""
+    samples = np.asarray(points, dtype=np.float64)
+    samples = samples[np.isfinite(samples).all(axis=1)]
+    model_rotation = np.asarray(rotation, dtype=np.float64)
+    if (len(samples) < 3 or model_rotation.shape != (3, 3)
+            or not np.isfinite(model_rotation).all()
+            or not np.isfinite(thickness) or thickness <= 0.0
+            or not 50.0 < surface_percentile < 100.0):
+        return None
+    orthogonal = np.allclose(
+        model_rotation.T @ model_rotation, np.eye(3), atol=1e-5
+    )
+    if (not orthogonal
+            or not np.isclose(np.linalg.det(model_rotation), 1.0, atol=1e-5)):
+        return None
+    local = samples @ model_rotation
+    planar_bounds = np.percentile(local[:, :2], [2.0, 98.0], axis=0)
+    planar_center = np.mean(planar_bounds, axis=0)
+    visible_surface = float(np.percentile(local[:, 2], surface_percentile))
+    local_center = np.array([
+        planar_center[0], planar_center[1], visible_surface - thickness * 0.5
+    ])
+    return model_rotation @ local_center
+
+
 def _planar_rectangle(points_xy: np.ndarray):
     """Estimate robust center and principal rectangle axes in table XY."""
     # A vertical side produces many 3D samples at almost identical XY. Collapse
@@ -129,9 +201,12 @@ def estimate_duplo_table_pose(
     table_height: float,
     dimensions,
     height_tolerance: float,
-    height_ambiguity_margin: float = 0.002
+    height_ambiguity_margin: float = 0.002,
+    diagnostics=None,
 ):
     """Estimate fixed model axes without fitting roll/pitch to visible sides."""
+    if diagnostics is not None:
+        diagnostics.clear()
     points = np.asarray(points_base, dtype=np.float64)
     dimensions = np.asarray(dimensions, dtype=np.float64)
     if len(points) < 3 or dimensions.shape != (3,):
@@ -156,6 +231,8 @@ def estimate_duplo_table_pose(
     # The upper percentile represents the visible top surface even when the
     # oblique camera also sees a vertical side extending down to the table.
     observed_height = float(np.percentile(points_table[:, 2], 90.0))
+    if diagnostics is not None:
+        diagnostics['observed_height'] = observed_height
     placement = classify_duplo_placement(
         observed_height,
         dimensions,
@@ -163,8 +240,13 @@ def estimate_duplo_table_pose(
         height_ambiguity_margin
     )
     if placement is None:
+        if diagnostics is not None:
+            diagnostics['placement'] = None
         return None
     vertical_index, placement_name = placement
+    if diagnostics is not None:
+        diagnostics['placement'] = placement_name
+        diagnostics['vertical_index'] = vertical_index
 
     rectangle_center, major_2d, _ = _planar_rectangle(points_table[:, :2])
     major_base = table_rotation[:, :2] @ major_2d

@@ -27,6 +27,7 @@ setup(
             'control_node = grasp_control.control_node:main',
             'grasp_router_node = grasp_control.grasp_router_node:main',
             'rb3_dummy_executor_node = grasp_control.rb3_dummy_executor_node:main',
+            'experiment_logger_node = grasp_control.experiment_logger_node:main',
         ],
     },
 )

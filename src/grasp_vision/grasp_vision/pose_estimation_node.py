@@ -15,8 +15,94 @@ import tf2_ros
 
 from grasp_vision.duplo_geometry import dominant_plane_table_angle
 from grasp_vision.duplo_geometry import estimate_duplo_table_pose
+from grasp_vision.duplo_geometry import canonical_surface_angle_error
 from grasp_vision.duplo_geometry import is_canonical_surface_angle
+from grasp_vision.duplo_geometry import orient_normal_toward_camera
+from grasp_vision.duplo_geometry import pca_surface_table_angle
+from grasp_vision.duplo_geometry import visible_surface_box_center
 from grasp_vision.table_geometry import transform_points
+
+
+def estimate_hammer_handle_center(
+    points: np.ndarray,
+    centroid: np.ndarray,
+    long_axis: np.ndarray,
+    lateral_axis: np.ndarray,
+):
+    """Estimate the measured handle midpoint for a handle-to-head axis."""
+    points = np.asarray(points, dtype=np.float64)
+    centroid = np.asarray(centroid, dtype=np.float64)
+    long_axis = np.asarray(long_axis, dtype=np.float64)
+    lateral_axis = np.asarray(lateral_axis, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 24:
+        return None, {'reason': 'insufficient_points'}
+    long_norm = float(np.linalg.norm(long_axis))
+    lateral_norm = float(np.linalg.norm(lateral_axis))
+    if long_norm < 1e-9 or lateral_norm < 1e-9:
+        return None, {'reason': 'invalid_axis'}
+    long_axis = long_axis / long_norm
+    lateral_axis = lateral_axis / lateral_norm
+
+    relative = points - centroid
+    longitudinal = relative @ long_axis
+    lateral = relative @ lateral_axis
+    low, high = np.percentile(longitudinal, [2.0, 98.0])
+    span = float(high - low)
+    if not np.isfinite(span) or span < 0.03:
+        return None, {'reason': 'insufficient_longitudinal_extent'}
+
+    bin_count = 10
+    edges = np.linspace(low, high, bin_count + 1)
+    widths = np.full(bin_count, np.nan, dtype=np.float64)
+    counts = np.zeros(bin_count, dtype=np.int32)
+    for index in range(bin_count):
+        selected = longitudinal >= edges[index]
+        if index == bin_count - 1:
+            selected &= longitudinal <= edges[index + 1]
+        else:
+            selected &= longitudinal < edges[index + 1]
+        counts[index] = int(np.count_nonzero(selected))
+        if counts[index] >= 4:
+            widths[index] = float(
+                np.percentile(lateral[selected], 90.0)
+                - np.percentile(lateral[selected], 10.0)
+            )
+
+    valid_widths = widths[np.isfinite(widths)]
+    head_boundary = None
+    if len(valid_widths) >= 5:
+        handle_width = float(np.percentile(valid_widths, 35.0))
+        head_width = float(np.percentile(valid_widths, 90.0))
+        if head_width >= max(handle_width * 1.45, handle_width + 0.008):
+            threshold = handle_width + 0.55 * (head_width - handle_width)
+            wide = np.isfinite(widths) & (widths >= threshold)
+            positive_wide = np.flatnonzero(
+                wide & (np.arange(bin_count) >= 6)
+            )
+            if len(positive_wide):
+                first = int(positive_wide[-1])
+                while first > 6 and (
+                    wide[first - 1] or counts[first - 1] < 4
+                ):
+                    first -= 1
+                head_boundary = float(edges[first])
+
+    reason = 'measured_head_transition'
+    if head_boundary is None or head_boundary <= low + 0.35 * span:
+        # Retain a conservative result for partially occluded heads, but use
+        # this cloud's measured extent instead of the fixed model length.
+        head_boundary = float(low + 0.82 * span)
+        reason = 'measured_extent_fallback'
+
+    handle_midpoint = 0.5 * (float(low) + head_boundary)
+    center = centroid + long_axis * handle_midpoint
+    return center, {
+        'reason': reason,
+        'observed_length_m': span,
+        'handle_start_m': float(low),
+        'head_boundary_m': head_boundary,
+        'handle_midpoint_m': handle_midpoint,
+    }
 
 
 def rotation_matrix_to_quaternion(R: np.ndarray) -> np.ndarray:
@@ -68,7 +154,9 @@ class PoseEstimationNode(Node):
         self.declare_parameter(
             'duplo_canonical_surface_tolerance_deg', 12.0
         )
+        self.declare_parameter('duplo_canonical_boundary_margin_deg', 4.0)
         self.declare_parameter('duplo_surface_plane_distance_m', 0.0025)
+        self.declare_parameter('duplo_pca_surface_percentile', 90.0)
         self.base_frame = str(self.get_parameter('base_frame').value)
         self.table_sync_slop = float(
             self.get_parameter('table_sync_slop_sec').value
@@ -88,8 +176,14 @@ class PoseEstimationNode(Node):
                 'duplo_canonical_surface_tolerance_deg'
             ).value
         )
+        self.duplo_canonical_boundary_margin = float(
+            self.get_parameter('duplo_canonical_boundary_margin_deg').value
+        )
         self.duplo_surface_plane_distance = float(
             self.get_parameter('duplo_surface_plane_distance_m').value
+        )
+        self.duplo_pca_surface_percentile = float(
+            self.get_parameter('duplo_pca_surface_percentile').value
         )
 
         # 실측 치수 (미터 단위)
@@ -164,12 +258,22 @@ class PoseEstimationNode(Node):
         self.get_logger().info('Pose Estimation & Grasp Node Started.')
 
     def class_cb(self, msg: String):
-        self.current_class = msg.data.strip().lower()
+        new_class = msg.data.strip().lower()
+        if new_class != self.current_class:
+            self.get_logger().info(
+                f'Vision target class changed: '
+                f'{self.current_class or "<none>"} -> '
+                f'{new_class or "<none>"}'
+            )
+        self.current_class = new_class
 
     def cloud_cb(self, msg: PointCloud2, table_plane: TablePlane):
         points = self.unpack_pointcloud2(msg)
+        # Freeze the class for the whole callback. A newer detection may
+        # arrive while this point cloud is still being processed.
+        class_name = self.current_class
 
-        if len(points) < self.min_points or not self.current_class:
+        if len(points) < self.min_points or not class_name:
             self.clear_markers(msg.header)
             return
 
@@ -184,11 +288,12 @@ class PoseEstimationNode(Node):
             return
 
         output_header = msg.header
-        if 'duplo' in self.current_class:
-            base_points = self.points_to_base(filtered_points, msg)
-            if base_points is None:
+        if 'duplo' in class_name:
+            base_geometry = self.points_to_base(filtered_points, msg)
+            if base_geometry is None:
                 self.clear_markers(msg.header)
                 return
+            base_points, camera_position = base_geometry
             result = self.process_duplo_with_table(base_points, table_plane)
             if result is None:
                 if not self.allow_tilted_duplo_fallback:
@@ -201,7 +306,8 @@ class PoseEstimationNode(Node):
                 # estimator instead of dropping the pose completely.
                 result = self.estimate_pose(
                     base_points,
-                    self.current_class,
+                    class_name,
+                    camera_position=camera_position,
                 )
                 self.get_logger().warn(
                     'Using tilted-Duplo PCA fallback because canonical '
@@ -216,7 +322,7 @@ class PoseEstimationNode(Node):
             # Preserve the existing PCA path for non-Duplo classes.
             obj_pose, grasp_pose, box_dims = self.estimate_pose(
                 filtered_points,
-                self.current_class
+                class_name
             )
 
         if obj_pose is None:
@@ -233,6 +339,12 @@ class PoseEstimationNode(Node):
 
         self.object_pose_pub.publish(obj_msg)
         self.grasp_pose_pub.publish(grasp_msg)
+        self.get_logger().info(
+            f'Published 6D pose: class={class_name}, '
+            f'stamp={msg.header.stamp.sec}.{msg.header.stamp.nanosec:09d}, '
+            f'frame={output_header.frame_id}.',
+            throttle_duration_sec=2.0,
+        )
 
         # 4) TF 브로드캐스트 (object_frame & grasp_frame)
         self.broadcast_tf(
@@ -273,7 +385,7 @@ class PoseEstimationNode(Node):
             transform.transform.rotation.z,
             transform.transform.rotation.w,
         ])
-        return transform_points(points, translation, quaternion)
+        return transform_points(points, translation, quaternion), translation
 
     def process_duplo_with_table(
         self,
@@ -287,13 +399,15 @@ class PoseEstimationNode(Node):
             table_plane.normal.z,
         ])
         model_dims = self.duplo_dims[:3]
+        geometry_diagnostics = {}
         result = estimate_duplo_table_pose(
             points_base,
             normal,
             table_plane.height,
             model_dims,
             self.duplo_height_tolerance,
-            self.duplo_height_ambiguity_margin
+            self.duplo_height_ambiguity_margin,
+            diagnostics=geometry_diagnostics,
         )
         if result is not None:
             alignment = dominant_plane_table_angle(
@@ -309,21 +423,52 @@ class PoseEstimationNode(Node):
                 )
                 return None
             surface_angle, inlier_ratio = alignment
+            pca_angle = None
             if not is_canonical_surface_angle(
                 surface_angle,
                 self.duplo_canonical_surface_tolerance,
             ):
-                self.get_logger().warn(
-                    'Duplo canonical placement rejected: dominant surface '
-                    f'angle={surface_angle:.1f} deg, '
-                    f'inlier_ratio={inlier_ratio:.1%}; using tilted PCA.',
-                    throttle_duration_sec=2.0,
+                boundary_limit = (
+                    self.duplo_canonical_surface_tolerance
+                    + self.duplo_canonical_boundary_margin
                 )
-                return None
+                near_boundary = (
+                    canonical_surface_angle_error(surface_angle)
+                    <= boundary_limit
+                )
+                if near_boundary:
+                    pca_angle = pca_surface_table_angle(points_base, normal)
+                if (pca_angle is None or not is_canonical_surface_angle(
+                        pca_angle,
+                        self.duplo_canonical_surface_tolerance,
+                )):
+                    pca_text = ('unavailable' if pca_angle is None
+                                else f'{pca_angle:.1f} deg')
+                    self.get_logger().warn(
+                        'Duplo canonical placement rejected: dominant surface '
+                        f'angle={surface_angle:.1f} deg, '
+                        f'inlier_ratio={inlier_ratio:.1%}, '
+                        f'PCA surface angle={pca_text}; using tilted PCA.',
+                        throttle_duration_sec=2.0,
+                    )
+                    return None
+            pca_text = ('not_needed' if pca_angle is None
+                        else f'{pca_angle:.1f} deg')
+            self.get_logger().info(
+                f'Duplo pose path=canonical, '
+                f'placement={result.placement}, '
+                f'observed_height={result.observed_height * 1000.0:.1f} mm, '
+                f'dominant_angle={surface_angle:.1f} deg, '
+                f'inlier_ratio={inlier_ratio:.1%}, PCA_angle={pca_text}.',
+                throttle_duration_sec=2.0,
+            )
         if result is None:
+            observed_height = geometry_diagnostics.get('observed_height')
+            height_text = ('unavailable' if observed_height is None
+                           else f'{observed_height * 1000.0:.1f} mm')
             self.get_logger().warn(
-                'Duplo placement is ambiguous: visible height does not match '
-                '23.1, 31.0, or 63.1 mm.',
+                f'Duplo placement is ambiguous: observed_height={height_text} '
+                'does not uniquely match 23.1, 31.0, or 63.1 mm.',
                 throttle_duration_sec=2.0
             )
             return None
@@ -348,7 +493,9 @@ class PoseEstimationNode(Node):
         valid = np.isfinite(xyz).all(axis=1)
         return xyz[valid]
 
-    def estimate_pose(self, points: np.ndarray, class_name: str):
+    def estimate_pose(
+        self, points: np.ndarray, class_name: str, camera_position=None
+    ):
         """PCA를 이용해 표면 점군으로부터 물체 6D Pose 및 Grasp Pose 계산."""
         surface_centroid = np.mean(points, axis=0)
         centered = points - surface_centroid
@@ -362,11 +509,17 @@ class PoseEstimationNode(Node):
         v1 = eigenvectors[:, sort_idx[1]]  # Short axis
         v2 = eigenvectors[:, sort_idx[2]]  # Surface normal
 
-        # 법선 벡터(v2)가 항상 카메라 시선(-Z) 쪽을 향하도록 부호 정렬
-        # 카메라 광학 좌표계에서 카메라는 [0, 0, 0]에 위치함
-        to_cam = -surface_centroid
-        if np.dot(v2, to_cam) < 0.0:
-            v2 = -v2
+        if 'duplo' in class_name and camera_position is not None:
+            oriented = orient_normal_toward_camera(
+                v2, surface_centroid, camera_position
+            )
+            if oriented is not None:
+                v2 = oriented
+        else:
+            # Non-Duplo point clouds remain in the camera frame.
+            to_cam = -surface_centroid
+            if np.dot(v2, to_cam) < 0.0:
+                v2 = -v2
 
         # 오른손 법칙 직교좌표계 보장: v1 = v2 x v0
         v0 = v0 / np.linalg.norm(v0)
@@ -398,20 +551,32 @@ class PoseEstimationNode(Node):
     ):
         length, width, height, center_offset = self.duplo_dims
 
-        # 대칭성 해결 규칙:
-        # 카메라 좌표계 기준(상단 마운트)에서 로봇 베이스 방향(일반적으로 -Y 또는 -Z 방향)과
-        # 일관성을 갖도록 긴 변(v0)과 짧은 변(v1)의 방향을 고정합니다.
-        # 카메라 optical frame 기준 Y축(아래쪽)과의 내적이 양수가 되도록 정렬하여 180도 뒤집힘 방지
-        if v0[1] < 0.0:
+        # The fallback cloud is in base_link. Resolve the symmetric long-axis
+        # sign against its largest base-XY component, not camera optical Y.
+        dominant_component = int(np.argmax(np.abs(v0[:2])))
+        if v0[dominant_component] < 0.0:
             v0 = -v0
             v1 = -v1
 
-        # 물체 3D 중심점: 표면 중심에서 물체 내부(-v2 방향)로 center_offset(1.15cm) 이동
-        obj_center = centroid - v2 * center_offset
-
         # 물체 좌표계 R_obj = [v0, v1, v2] (X: 긴변, Y: 짧은변, Z: 윗면 법선)
         R_obj = np.column_stack((v0, v1, v2))
+        obj_center = visible_surface_box_center(
+            points,
+            R_obj,
+            height,
+            surface_percentile=self.duplo_pca_surface_percentile,
+        )
+        if obj_center is None:
+            obj_center = centroid - v2 * center_offset
         q_obj = rotation_matrix_to_quaternion(R_obj)
+
+        self.get_logger().info(
+            f'Duplo pose path=tilted_pca, '
+            f'surface_centroid={centroid.tolist()}, '
+            f'object_center={obj_center.tolist()}, '
+            f'visible_normal={v2.tolist()}.',
+            throttle_duration_sec=2.0,
+        )
 
         # RH-P12-RN 그리퍼 파지 자세:
         # 상단 수직 접근(Top-down approach: 그리퍼 접근축 Z_g = -v2)
@@ -460,8 +625,24 @@ class PoseEstimationNode(Node):
         R_obj = np.column_stack((v0, v1, v2))
         q_obj = rotation_matrix_to_quaternion(R_obj)
 
-        # 손잡이 파지점: 헤드 반대편(손잡이 영역)으로 중심 이동
-        grasp_center = centroid - v0 * (length * 0.25)
+        # 손잡이 파지점: 고정 262 mm 모델의 1/4 지점 대신 현재 점군에서
+        # 관측한 손잡이 시작과 넓은 헤드 경계의 중앙을 사용한다.
+        grasp_center, handle_diagnostics = estimate_hammer_handle_center(
+            points, centroid, v0, v1
+        )
+        if grasp_center is None:
+            grasp_center = centroid - v0 * (length * 0.25)
+            handle_diagnostics = {
+                **handle_diagnostics,
+                'reason': f'{handle_diagnostics["reason"]}_model_fallback',
+            }
+        self.get_logger().info(
+            'Hammer grasp geometry: class=hammer, '
+            f'reason={handle_diagnostics["reason"]}, '
+            f'observed_length_m='
+            f'{handle_diagnostics.get("observed_length_m", float("nan")):.4f}, '
+            f'grasp_center={grasp_center.tolist()}.'
+        )
 
         # RH-P12-RN 그리퍼가 손잡이를 감싸쥘 수 있는 자세:
         # Z_g: 상단 수직 접근 (-v2)

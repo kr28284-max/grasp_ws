@@ -238,6 +238,13 @@ class GraspControlNode(Node):
         self.declare_parameter('grasp_position_threshold', -0.008)
         self.declare_parameter('require_grasp_confirmation', True)
         self.declare_parameter('pick_calibration_xyz_m', [0.0, 0.0, 0.0])
+        self.declare_parameter(
+            'duplo_pick_calibration_xyz_m', [0.0, 0.0, 0.0]
+        )
+        self.declare_parameter(
+            'hammer_pick_calibration_xyz_m', [0.0, 0.0, 0.0]
+        )
+        self.declare_parameter('hammer_require_grasp_confirmation', True)
         self.declare_parameter('pregrasp_offset_xyz_m', [0.0, 0.0, 0.05])
         self.declare_parameter('retreat_offset_z_m', 0.15)
         self.declare_parameter(
@@ -263,6 +270,7 @@ class GraspControlNode(Node):
         self.declare_parameter('workspace_min_xyz_m', [0.05, -0.30, 0.01])
         self.declare_parameter('workspace_max_xyz_m', [0.45, 0.30, 0.45])
         self.declare_parameter('return_home_on_error', True)
+        self.declare_parameter('hold_recognition_on_infeasible', True)
         self.declare_parameter('max_orientation_residual_deg', 20.0)
         self.declare_parameter(
             'grasp_tilt_candidates_deg', [0.0, 15.0, 30.0, 45.0, 60.0]
@@ -299,6 +307,15 @@ class GraspControlNode(Node):
             value('require_grasp_confirmation')
         )
         self.pick_calibration = self._xyz(value('pick_calibration_xyz_m'))
+        self.duplo_pick_calibration = self._xyz(
+            value('duplo_pick_calibration_xyz_m')
+        )
+        self.hammer_pick_calibration = self._xyz(
+            value('hammer_pick_calibration_xyz_m')
+        )
+        self.hammer_require_grasp_confirmation = bool(
+            value('hammer_require_grasp_confirmation')
+        )
         self.pregrasp_offset = self._xyz(value('pregrasp_offset_xyz_m'))
         self.retreat_offset_z = float(value('retreat_offset_z_m'))
         self.pick_orientation = self._quaternion(
@@ -325,6 +342,9 @@ class GraspControlNode(Node):
         self.workspace_min = self._xyz(value('workspace_min_xyz_m'))
         self.workspace_max = self._xyz(value('workspace_max_xyz_m'))
         self.return_home_on_error = bool(value('return_home_on_error'))
+        self.hold_recognition_on_infeasible = bool(
+            value('hold_recognition_on_infeasible')
+        )
         self.max_orientation_residual = math.radians(
             float(value('max_orientation_residual_deg'))
         )
@@ -573,9 +593,10 @@ class GraspControlNode(Node):
                 self._matching_object_pose_locked(desired_pose)
             )
             table_plane = copy.deepcopy(self.latest_table_plane)
+            object_class = self.current_class.strip().lower()
         threading.Thread(
             target=self._execute_candidate,
-            args=(desired_pose, object_pose, table_plane),
+            args=(desired_pose, object_pose, table_plane, object_class),
             name='openmanipulator-execution',
             daemon=True,
         ).start()
@@ -740,8 +761,10 @@ class GraspControlNode(Node):
         desired_pose: PoseStamped,
         object_pose: Optional[PoseStamped] = None,
         table_plane: Optional[TablePlane] = None,
+        object_class: str = '',
     ) -> None:
         result_published = False
+        motion_started = False
         command_pose = copy.deepcopy(desired_pose)
         orientation_residual = math.inf
         try:
@@ -749,8 +772,17 @@ class GraspControlNode(Node):
             if table_plane is None:
                 raise ValueError('stable table plane is unavailable')
             self._log_pose('RAW DESIRED GRASP', desired_pose)
+            pick_calibration = self._pick_calibration_for_class(object_class)
+            require_confirmation = self._confirmation_required_for_class(
+                object_class
+            )
+            self.get_logger().info(
+                f'[PICK POLICY] class={object_class or "unknown"}, '
+                f'calibration_xyz={pick_calibration}, '
+                f'require_confirmation={require_confirmation}'
+            )
             base_pick = self._offset_pose(
-                desired_pose, self.pick_calibration
+                desired_pose, pick_calibration
             )
             self._validate_workspace(base_pick)
             base_pregrasp = self._offset_pose(
@@ -932,6 +964,7 @@ class GraspControlNode(Node):
                 f'FK residual={math.degrees(orientation_residual):.1f} deg'
             )
 
+            motion_started = True
             self.publish_status('EXECUTE: Opening gripper')
             self._send_gripper(self.gripper_open, 'OPEN')
             self.publish_status('EXECUTE: Running verified PRE-GRASP trajectory')
@@ -942,7 +975,12 @@ class GraspControlNode(Node):
             self.publish_status('EXECUTE: Running verified PICK trajectory')
             self._execute_trajectory(pick_trajectory, 'PICK')
             self.publish_status('EXECUTE: Closing gripper')
-            self._send_gripper(self.gripper_closed, 'CLOSE', accept_stall=True)
+            self._send_gripper(
+                self.gripper_closed,
+                'CLOSE',
+                accept_stall=True,
+                require_confirmation=require_confirmation,
+            )
             self.publish_status('EXECUTE: Vertical retreat')
             self._send_vertical_retreat()
             self.publish_status('EXECUTE: Moving to CARGO pose')
@@ -972,7 +1010,16 @@ class GraspControlNode(Node):
             result_published = True
         except ValueError as exc:
             self.publish_status(f'INFEASIBLE: {exc}')
-            self._safe_return_home('INFEASIBLE')
+            if self._return_home_after_infeasible(
+                motion_started,
+                self.hold_recognition_on_infeasible,
+            ):
+                self._safe_return_home('INFEASIBLE')
+            else:
+                self.publish_status(
+                    'INFEASIBLE: Holding RECOGNITION pose while routing '
+                    'the candidate to simulation'
+                )
             self._publish_result(
                 desired_pose,
                 command_pose,
@@ -1043,6 +1090,55 @@ class GraspControlNode(Node):
             self._send_joint_pose(self.home_pose, 'HOME')
         except Exception as exc:
             self.publish_status(f'ERROR: HOME after {reason} failed: {exc}')
+
+    @staticmethod
+    def _return_home_after_infeasible(
+        motion_started: bool,
+        hold_recognition_on_infeasible: bool,
+    ) -> bool:
+        """Keep recognition only while planning has not moved the arm."""
+        return motion_started or not hold_recognition_on_infeasible
+
+    def _pick_calibration_for_class(self, object_class: str):
+        """Return a frozen per-object correction for this execution."""
+        return self._select_pick_calibration(
+            object_class,
+            self.pick_calibration,
+            self.duplo_pick_calibration,
+            self.hammer_pick_calibration,
+        )
+
+    @staticmethod
+    def _select_pick_calibration(
+        object_class: str,
+        default_calibration,
+        duplo_calibration,
+        hammer_calibration,
+    ):
+        normalized = object_class.strip().lower()
+        if 'duplo' in normalized:
+            return duplo_calibration
+        if 'hammer' in normalized:
+            return hammer_calibration
+        return default_calibration
+
+    def _confirmation_required_for_class(self, object_class: str) -> bool:
+        """Require positive empty-grip rejection for Hammer picks."""
+        return self._select_confirmation_requirement(
+            object_class,
+            self.require_grasp_confirmation,
+            self.hammer_require_grasp_confirmation,
+        )
+
+    @staticmethod
+    def _select_confirmation_requirement(
+        object_class: str,
+        default_required: bool,
+        hammer_required: bool,
+    ) -> bool:
+        if 'hammer' in object_class.strip().lower():
+            return hammer_required
+        return default_required
 
     @staticmethod
     def _pose_with_orientation(source: PoseStamped, orientation) -> PoseStamped:
@@ -1481,6 +1577,7 @@ class GraspControlNode(Node):
         position: float,
         label: str,
         accept_stall: bool = False,
+        require_confirmation: Optional[bool] = None,
     ) -> None:
         self._wait_action_server(self.gripper_client, 'gripper')
         goal = GripperCommand.Goal()
@@ -1491,6 +1588,11 @@ class GraspControlNode(Node):
         )
         result = response.result
         if accept_stall:
+            confirmation_required = (
+                self.require_grasp_confirmation
+                if require_confirmation is None
+                else bool(require_confirmation)
+            )
             if (
                 result.stalled
                 and result.position >= self.grasp_position_threshold
@@ -1500,7 +1602,7 @@ class GraspControlNode(Node):
                 )
                 return
             if result.reached_goal:
-                if self.require_grasp_confirmation:
+                if confirmation_required:
                     raise RuntimeError(
                         'gripper fully closed; no object was detected'
                     )

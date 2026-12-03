@@ -21,10 +21,15 @@ grasp_control_node:
     grasp_position_threshold: -0.008
     # This gripper reports reached_goal even when the Duplo is visibly held.
     require_grasp_confirmation: false
+    # Hammer must obstruct the fingers. A fully closed command is an empty
+    # grasp and must not continue to LIFT/CARGO as a false success.
+    hammer_require_grasp_confirmation: true
 
-    # The PCA grasp point differs from EATED's bounding-box center, so the old
-    # +2 cm X calibration is intentionally not copied.
+    # Fallback for unknown classes. Known objects use the class-specific
+    # corrections below so Hammer does not inherit Duplo's empirical X shift.
     pick_calibration_xyz_m: [0.02, 0.0, 0.045]
+    duplo_pick_calibration_xyz_m: [0.02, 0.0, 0.045]
+    hammer_pick_calibration_xyz_m: [0.0, 0.0, 0.045]
     pregrasp_offset_xyz_m: [0.0, 0.0, 0.05]
     retreat_offset_z_m: 0.15
     pick_orientation_xyzw: [0.0, 0.7071068, 0.0, 0.7071068]
@@ -51,6 +56,9 @@ grasp_control_node:
     workspace_min_xyz_m: [0.05, -0.30, 0.00]
     workspace_max_xyz_m: [0.45, 0.30, 0.45]
     return_home_on_error: true
+    # Planning-only infeasibility leaves the arm at RECOGNITION while the
+    # router sends the paired 6D pose to the configured simulation backend.
+    hold_recognition_on_infeasible: true
     max_orientation_residual_deg: 30.0
     grasp_tilt_candidates_deg: [0.0, 30.0, 60.0, 70.0, 80.0, 95.0]
     tilted_orientation_tolerance_deg: 15.0
@@ -70,3 +78,10 @@ grasp_router_node:
     enable_keyboard_menu: true
     # Select where OpenMANIPULATOR-X-infeasible requests are sent.
     fallback_backend: rb3_dummy
+    # Skip the physical arm's tilt search when the object's projected long
+    # axis is too far from the arm-to-object bearing. The handle grasp is also
+    # 180-deg symmetric for physical-arm reachability.
+    enable_direct_yaw_fallback: true
+    direct_yaw_max_error_deg: 30.0
+    direct_yaw_object_classes: [duplo, hammer]
+    arm_base_xy_m: [-0.080, 0.0]

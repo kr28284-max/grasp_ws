@@ -44,7 +44,12 @@ pose_estimation_node:
     # Canonical surfaces must be near parallel or perpendicular to the table.
     # Intermediate dominant-plane angles retain the measured PCA pose.
     duplo_canonical_surface_tolerance_deg: 12.0
+    # Near the threshold, require the full-cloud PCA surface to agree before
+    # leaving the table-referenced canonical path.
+    duplo_canonical_boundary_margin_deg: 4.0
     duplo_surface_plane_distance_m: 0.0025
+    # Camera-facing surface percentile used only by tilted PCA Object center.
+    duplo_pca_surface_percentile: 90.0
     duplo_length: 0.0631
     duplo_width: 0.0310
     duplo_height: 0.0231

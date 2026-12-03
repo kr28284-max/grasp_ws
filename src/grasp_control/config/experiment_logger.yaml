@@ -1,0 +1,7 @@
+experiment_logger_node:
+  ros__parameters:
+    csv_path: /home/user/grasp_ws/results/grasp_experiment_results.csv
+    trial_timeout_sec: 240.0
+    # To select columns, set 'columns' to an ordered list of names from
+    # experiment_logger_node.COLUMNS before creating the first CSV.
+    # Existing CSV headers must match exactly; a changed schema requires a new path.

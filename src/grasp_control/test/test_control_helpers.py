@@ -124,6 +124,50 @@ def test_quaternion_to_rpy_reports_expected_angles():
     assert math.degrees(yaw) == pytest.approx(90.0)
 
 
+@pytest.mark.parametrize(
+    ('motion_started', 'hold_recognition', 'expected_home'),
+    [
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+        (True, False, True),
+    ],
+)
+def test_infeasible_home_policy(
+    motion_started, hold_recognition, expected_home
+):
+    assert GraspControlNode._return_home_after_infeasible(
+        motion_started, hold_recognition
+    ) is expected_home
+
+
+@pytest.mark.parametrize(
+    ('object_class', 'expected'),
+    [
+        ('duplo_blue', (0.02, 0.0, 0.045)),
+        ('hammer', (0.0, 0.0, 0.045)),
+        ('unknown', (0.01, 0.02, 0.03)),
+    ],
+)
+def test_pick_calibration_is_selected_by_object_class(object_class, expected):
+    selected = GraspControlNode._select_pick_calibration(
+        object_class,
+        (0.01, 0.02, 0.03),
+        (0.02, 0.0, 0.045),
+        (0.0, 0.0, 0.045),
+    )
+    assert selected == expected
+
+
+def test_hammer_requires_confirmation_without_changing_duplo_policy():
+    assert GraspControlNode._select_confirmation_requirement(
+        'hammer_blue', False, True
+    ) is True
+    assert GraspControlNode._select_confirmation_requirement(
+        'duplo_blue', False, True
+    ) is False
+
+
 def test_quaternion_average_handles_signs_and_reports_deviation():
     half_angle = math.radians(1.0)
     first = [0.0, 0.0, math.sin(half_angle), math.cos(half_angle)]

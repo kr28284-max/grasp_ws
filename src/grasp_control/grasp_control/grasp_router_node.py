@@ -1,7 +1,10 @@
 """Route a grasp to OpenMANIPULATOR-X, UR5, or the RB3 dummy adapter."""
 
+import math
+import json
 import threading
 import time
+import uuid
 from collections import deque
 
 import rclpy
@@ -29,6 +32,12 @@ class GraspRouterNode(Node):
         self.declare_parameter('reset_timeout_sec', 120.0)
         self.declare_parameter('enable_keyboard_menu', False)
         self.declare_parameter('fallback_backend', 'rb3_dummy')
+        self.declare_parameter('enable_direct_yaw_fallback', True)
+        self.declare_parameter('direct_yaw_max_error_deg', 30.0)
+        self.declare_parameter(
+            'direct_yaw_object_classes', ['duplo', 'hammer']
+        )
+        self.declare_parameter('arm_base_xy_m', [-0.080, 0.0])
         self.candidate_timeout = float(
             self.get_parameter('candidate_timeout_sec').value
         )
@@ -48,6 +57,26 @@ class GraspRouterNode(Node):
             raise ValueError(
                 'fallback_backend must be either rb3_dummy or ur5'
             )
+        self.enable_direct_yaw_fallback = bool(
+            self.get_parameter('enable_direct_yaw_fallback').value
+        )
+        self.direct_yaw_max_error = math.radians(float(
+            self.get_parameter('direct_yaw_max_error_deg').value
+        ))
+        self.direct_yaw_object_classes = {
+            str(name).strip().lower()
+            for name in self.get_parameter(
+                'direct_yaw_object_classes'
+            ).value
+        }
+        arm_base_xy = list(self.get_parameter('arm_base_xy_m').value)
+        if not 0.0 <= self.direct_yaw_max_error <= math.pi / 2.0:
+            raise ValueError(
+                'direct_yaw_max_error_deg must be between 0 and 90'
+            )
+        if len(arm_base_xy) != 2:
+            raise ValueError('arm_base_xy_m must contain exactly two values')
+        self.arm_base_xy = (float(arm_base_xy[0]), float(arm_base_xy[1]))
         self.lock = threading.Lock()
         self.state = self.IDLE
         self.waiting_since = 0.0
@@ -58,6 +87,7 @@ class GraspRouterNode(Node):
         self.pending_grasp_since = 0.0
         self.current_class = ''
         self.active_candidate = None
+        self.experiment_id = None
 
         self.create_subscription(
             Bool, '/grasp/execute_trigger', self.trigger_cb, 10
@@ -144,6 +174,9 @@ class GraspRouterNode(Node):
         self.status_pub = self.create_publisher(
             String, '/grasp/router_status', 10
         )
+        self.experiment_pub = self.create_publisher(
+            String, '/grasp/experiment/event', 10
+        )
         self.timeout_timer = self.create_timer(0.1, self.timeout_cb)
         self.publish_status('IDLE: Waiting for execute trigger')
         if self.enable_keyboard_menu:
@@ -216,6 +249,33 @@ class GraspRouterNode(Node):
         self.status_pub.publish(String(data=text))
         self.get_logger().info(f'[ROUTER] {text}')
 
+    @staticmethod
+    def _pose_data(msg):
+        p, q = msg.pose.position, msg.pose.orientation
+        return {'frame': msg.header.frame_id, 'stamp_sec': msg.header.stamp.sec,
+                'stamp_nanosec': msg.header.stamp.nanosec,
+                'x': p.x, 'y': p.y, 'z': p.z,
+                'qx': q.x, 'qy': q.y, 'qz': q.z, 'qw': q.w}
+
+    def _experiment_event(self, kind, **fields):
+        if self.experiment_id is None:
+            return
+        try:
+            self.experiment_pub.publish(String(data=json.dumps(
+                {'id': self.experiment_id, 'kind': kind, **fields},
+                allow_nan=False)))
+        except Exception as exc:
+            self.get_logger().error(f'Experiment event unavailable: {exc}')
+
+    def _finish_experiment(self, result, stage='', reason=''):
+        self._experiment_event('finish', result=result, stage=stage, reason=reason)
+        self.experiment_id = None
+
+    def _candidate_matches(self, msg):
+        return (self.active_candidate is not None
+                and msg.header.stamp.sec == self.active_candidate.header.stamp.sec
+                and msg.header.stamp.nanosec == self.active_candidate.header.stamp.nanosec)
+
     def trigger_cb(self, msg: Bool) -> None:
         if not msg.data:
             return
@@ -232,6 +292,8 @@ class GraspRouterNode(Node):
             self.pending_grasp_pose = None
             self.pending_grasp_since = 0.0
             self.active_candidate = None
+            self.experiment_id = uuid.uuid4().hex
+        self._experiment_event('start')
         if reset_ur5:
             self.publish_status('RESETTING: Requesting UR5 safe initial state')
             self.ur5_reset_pub.publish(Bool(data=True))
@@ -251,7 +313,9 @@ class GraspRouterNode(Node):
             self.publish_status(
                 'ERROR: UR5 reset failed; recognition remains blocked'
             )
+            self._finish_experiment('FAIL', 'RESET', 'UR5 reset failed')
             return
+        self._experiment_event('reset_done')
         self.publish_status(
             'PREPARING: UR5 reset complete; requesting RECOGNITION pose'
         )
@@ -273,6 +337,7 @@ class GraspRouterNode(Node):
         self.publish_status(
             'COMMAND: Cancelling current action and going HOME'
         )
+        self._finish_experiment('CANCELLED', reason='HOME requested')
         self.home_pub.publish(Bool(data=True))
 
     def pause_trigger_cb(self, msg: Bool) -> None:
@@ -283,6 +348,7 @@ class GraspRouterNode(Node):
             self.pending_grasp_pose = None
             self.pending_grasp_since = 0.0
         self.publish_status('COMMAND: Pausing at the current position')
+        self._finish_experiment('CANCELLED', reason='Pause requested')
         self.pause_pub.publish(Bool(data=True))
 
     def openmanipulator_ready_cb(self, msg: Bool) -> None:
@@ -302,12 +368,15 @@ class GraspRouterNode(Node):
             self.publish_status(
                 'ERROR: OpenMANIPULATOR-X could not enter RECOGNITION pose'
             )
+            self._finish_experiment('FAIL', 'RECOGNITION', 'Recognition pose failed')
         else:
+            self._experiment_event('recognition_ready')
             self.publish_status(
                 'WAITING_POSE: Waiting for a fresh stable 6D grasp pose'
             )
 
     def candidate_cb(self, msg: PoseStamped) -> None:
+        direct_route = None
         with self.lock:
             if self.state != self.WAITING_POSE:
                 return
@@ -321,14 +390,16 @@ class GraspRouterNode(Node):
                     f'{self.candidate_pair_timeout:.1f} s.'
                 )
                 return
-            self._activate_candidate_locked(msg, object_pose)
-        self._publish_openmanipulator_candidate(msg)
+            direct_route = self._activate_candidate_locked(msg, object_pose)
+        if direct_route is None:
+            self._publish_openmanipulator_candidate(msg)
+        else:
+            self._publish_direct_yaw_fallback(*direct_route)
 
     def _activate_candidate_locked(
         self, grasp_pose: PoseStamped, object_pose: PoseStamped
-    ) -> None:
-        """Pair one camera frame and mark it ready for OMX execution."""
-        self.state = self.EXECUTING_OMX
+    ):
+        """Pair one frame and return direct-fallback diagnostics if needed."""
         self.pending_grasp_pose = None
         self.pending_grasp_since = 0.0
         candidate = GraspCandidate()
@@ -337,6 +408,92 @@ class GraspRouterNode(Node):
         candidate.object_pose = object_pose
         candidate.grasp_pose = grasp_pose
         self.active_candidate = candidate
+        self._experiment_event('candidate', object_class=candidate.object_class,
+                               object_pose=self._pose_data(object_pose),
+                               grasp_pose=self._pose_data(grasp_pose))
+        yaw_check = self._direct_yaw_fallback_check(candidate)
+        if yaw_check is None:
+            self.state = self.EXECUTING_OMX
+            return None
+        route_dummy = self.fallback_backend == 'rb3_dummy'
+        self.state = self.ROUTED_DUMMY if route_dummy else self.ROUTED_UR5
+        object_yaw, bearing, yaw_error = yaw_check
+        return candidate, route_dummy, object_yaw, bearing, yaw_error
+
+    @staticmethod
+    def _quaternion_planar_x_yaw(orientation):
+        """Return projected local-X yaw, or None when the axis is vertical."""
+        x = float(orientation.x)
+        y = float(orientation.y)
+        z = float(orientation.z)
+        w = float(orientation.w)
+        norm = math.sqrt(x * x + y * y + z * z + w * w)
+        if norm < 1e-9:
+            return None
+        x, y, z, w = x / norm, y / norm, z / norm, w / norm
+        axis_x = 1.0 - 2.0 * (y * y + z * z)
+        axis_y = 2.0 * (x * y + z * w)
+        if math.hypot(axis_x, axis_y) < 0.2:
+            return None
+        return math.atan2(axis_y, axis_x)
+
+    @staticmethod
+    def _symmetric_yaw_error(object_yaw: float, bearing: float) -> float:
+        """Return an unsigned yaw error with 180-degree object symmetry."""
+        delta = object_yaw - bearing
+        return abs((delta + math.pi / 2.0) % math.pi - math.pi / 2.0)
+
+    def _direct_yaw_fallback_check(self, candidate: GraspCandidate):
+        if not self.enable_direct_yaw_fallback:
+            return None
+        class_name = candidate.object_class.strip().lower()
+        if not any(
+            configured in class_name
+            for configured in self.direct_yaw_object_classes
+        ):
+            return None
+        object_yaw = self._quaternion_planar_x_yaw(
+            candidate.object_pose.pose.orientation
+        )
+        if object_yaw is None:
+            return None
+        position = candidate.object_pose.pose.position
+        bearing = math.atan2(
+            position.y - self.arm_base_xy[1],
+            position.x - self.arm_base_xy[0],
+        )
+        yaw_error = self._symmetric_yaw_error(object_yaw, bearing)
+        if yaw_error <= self.direct_yaw_max_error:
+            return None
+        return object_yaw, bearing, yaw_error
+
+    def _publish_direct_yaw_fallback(
+        self,
+        candidate: GraspCandidate,
+        route_dummy: bool,
+        object_yaw: float,
+        bearing: float,
+        yaw_error: float,
+    ) -> None:
+        backend_label = (
+            'RB3-730 dummy' if route_dummy else 'UR5e simulation'
+        )
+        self.publish_status(
+            'DIRECT FALLBACK: Object yaw is outside the '
+            'OpenMANIPULATOR-X graspable range; skipping tilt search '
+            f'(object yaw={math.degrees(object_yaw):.1f} deg, '
+            f'arm bearing={math.degrees(bearing):.1f} deg, '
+            f'symmetric error={math.degrees(yaw_error):.1f} deg, '
+            f'limit={math.degrees(self.direct_yaw_max_error):.1f} deg). '
+            f'Routing to {backend_label}.'
+        )
+        self._experiment_event('route', backend='UR5' if not route_dummy else 'NONE',
+                               reason='direct yaw fallback')
+        if route_dummy:
+            self.dummy_candidate_pub.publish(candidate)
+            self.dummy_execute_pub.publish(candidate.grasp_pose)
+        else:
+            self.ur5_candidate_pub.publish(candidate)
 
     def _publish_openmanipulator_candidate(
         self, grasp_pose: PoseStamped
@@ -348,6 +505,7 @@ class GraspRouterNode(Node):
 
     def object_pose_cb(self, msg: PoseStamped) -> None:
         matched_grasp = None
+        direct_route = None
         with self.lock:
             self.latest_object_pose = msg
             self.object_pose_history.append(msg)
@@ -357,13 +515,18 @@ class GraspRouterNode(Node):
                 and self._stamps_match(self.pending_grasp_pose, msg)
             ):
                 matched_grasp = self.pending_grasp_pose
-                self._activate_candidate_locked(matched_grasp, msg)
+                direct_route = self._activate_candidate_locked(
+                    matched_grasp, msg
+                )
         if matched_grasp is not None:
             self.get_logger().info(
                 'Timestamp-matched object pose arrived; resuming the '
                 'pending grasp candidate.'
             )
-            self._publish_openmanipulator_candidate(matched_grasp)
+            if direct_route is None:
+                self._publish_openmanipulator_candidate(matched_grasp)
+            else:
+                self._publish_direct_yaw_fallback(*direct_route)
 
     def class_cb(self, msg: String) -> None:
         with self.lock:
@@ -399,6 +562,13 @@ class GraspRouterNode(Node):
                 )
 
         residual_deg = msg.orientation_residual_rad * 180.0 / 3.141592653589793
+        if self._candidate_matches(msg):
+            self._experiment_event('omx_result', feasible=msg.feasible,
+                               executed=msg.executed, success=msg.success,
+                               reason=msg.message,
+                               residual_deg=residual_deg if math.isfinite(residual_deg) else None,
+                               command_pose=self._pose_data(msg.command_pose)
+                               if msg.feasible and math.isfinite(residual_deg) else None)
         if not msg.feasible:
             backend_label = (
                 'RB3-730 dummy' if route_dummy else 'UR5e simulation'
@@ -415,22 +585,29 @@ class GraspRouterNode(Node):
                 self.dummy_candidate_pub.publish(candidate)
             elif candidate is not None:
                 self.ur5_candidate_pub.publish(candidate)
+                self._experiment_event('route', backend='UR5', reason=msg.message)
             if route_dummy:
                 self.dummy_execute_pub.publish(msg.desired_pose)
             return
 
         if msg.success:
             self.publish_status('YES: OpenMANIPULATOR-X grasp succeeded')
+            if self._candidate_matches(msg):
+                self._finish_experiment('UNVERIFIED', reason='OMX motion completed; physical grasp unverified')
         else:
             self.publish_status(
                 f'ERROR: OpenMANIPULATOR-X execution failed: {msg.message}'
             )
+            if self._candidate_matches(msg):
+                self._finish_experiment('FAIL', 'OMX_EXECUTION', msg.message)
 
     def dummy_result_cb(self, msg: GraspExecutionResult) -> None:
         with self.lock:
             if self.state != self.ROUTED_DUMMY:
                 return
             self.state = self.IDLE
+        if self._candidate_matches(msg):
+            self._finish_experiment('UNVERIFIED', reason='RB3 dummy received request; no grasp executed')
         self.publish_status(
             'RB3_DUMMY: Desired 6D grasp pose received; '
             'no simulation or physical motion was executed.'
@@ -442,6 +619,18 @@ class GraspRouterNode(Node):
             if self.state != self.ROUTED_UR5:
                 return
             self.state = self.IDLE
+        if self._candidate_matches(msg):
+            self._experiment_event('ur5_result', feasible=msg.feasible,
+                               executed=msg.executed, success=msg.success,
+                               reason=msg.message,
+                               command_pose=self._pose_data(msg.command_pose)
+                               if msg.feasible else None)
+        if self._candidate_matches(msg):
+            self._finish_experiment(
+                'SUCCESS' if msg.success and msg.executed else
+                'UNVERIFIED' if msg.feasible and not msg.executed else 'FAIL',
+                '' if msg.success else 'UR5_EXECUTION' if msg.executed else 'UR5_PLANNING',
+                msg.message)
         if msg.success:
             self.publish_status(
                 f'UR5: Grasp execution succeeded: {msg.message}'
@@ -489,6 +678,7 @@ class GraspRouterNode(Node):
             self.publish_status(
                 'ERROR: UR5 reset timed out; recognition remains blocked'
             )
+            self._finish_experiment('TIMEOUT', 'RESET', 'UR5 reset timed out')
             return
         if expired_pair:
             self.get_logger().warn(
@@ -497,8 +687,10 @@ class GraspRouterNode(Node):
             )
         if not timed_out:
             return
-        self.publish_status('ERROR: Stable grasp-pose wait timed out')
-        self.home_pub.publish(Bool(data=True))
+        self.publish_status(
+            'TIMEOUT: Stable grasp pose unavailable; holding RECOGNITION pose'
+        )
+        self._finish_experiment('TIMEOUT', 'POSE_ESTIMATION', 'Stable grasp pose unavailable')
 
 
 def main(args=None) -> None:

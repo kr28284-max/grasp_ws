@@ -6,9 +6,13 @@ import numpy as np
 import pytest
 
 from grasp_vision.duplo_geometry import classify_duplo_placement
+from grasp_vision.duplo_geometry import canonical_surface_angle_error
 from grasp_vision.duplo_geometry import dominant_plane_table_angle
 from grasp_vision.duplo_geometry import estimate_duplo_table_pose
 from grasp_vision.duplo_geometry import is_canonical_surface_angle
+from grasp_vision.duplo_geometry import orient_normal_toward_camera
+from grasp_vision.duplo_geometry import pca_surface_table_angle
+from grasp_vision.duplo_geometry import visible_surface_box_center
 
 
 DIMENSIONS = np.array([0.0631, 0.0310, 0.0231])
@@ -67,6 +71,23 @@ def test_flat_pose_ignores_oblique_visible_side_for_roll_pitch():
     ))
     yaw_error = abs((estimated_yaw - 91.0 + 90.0) % 180.0 - 90.0)
     assert yaw_error < 1.0
+
+
+def test_table_pose_reports_height_and_placement_diagnostics():
+    diagnostics = {}
+    result = estimate_duplo_table_pose(
+        _flat_duplo_points(15.0, -0.0101),
+        table_normal=np.array([0.0, 0.0, 1.0]),
+        table_height=-0.0101,
+        dimensions=DIMENSIONS,
+        height_tolerance=0.010,
+        diagnostics=diagnostics,
+    )
+    assert result is not None
+    assert diagnostics['placement'] == 'flat'
+    assert diagnostics['observed_height'] == pytest.approx(
+        DIMENSIONS[2], abs=1e-6
+    )
 
 
 @pytest.mark.parametrize(
@@ -144,3 +165,62 @@ def test_dominant_plane_rejects_intermediate_lean_angle():
     assert measured == pytest.approx(35.0, abs=0.5)
     assert ratio > 0.95
     assert not is_canonical_surface_angle(measured, 12.0)
+
+
+@pytest.mark.parametrize(
+    ('angle', 'expected'),
+    [(0.0, 0.0), (12.4, 12.4), (76.0, 14.0), (90.0, 0.0)],
+)
+def test_canonical_surface_angle_error(angle, expected):
+    assert canonical_surface_angle_error(angle) == pytest.approx(expected)
+
+
+def test_pca_surface_angle_rejects_a_tilted_plane():
+    angle = math.radians(35.0)
+    first, second = np.meshgrid(
+        np.linspace(-0.03, 0.03, 40),
+        np.linspace(-0.015, 0.015, 25),
+    )
+    points = np.column_stack((
+        first.ravel(),
+        second.ravel() * math.cos(angle),
+        -second.ravel() * math.sin(angle),
+    ))
+    measured = pca_surface_table_angle(
+        points, np.array([0.0, 0.0, 1.0])
+    )
+    assert measured == pytest.approx(35.0, abs=0.5)
+
+
+@pytest.mark.parametrize('normal', ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]))
+def test_normal_uses_camera_position_in_base_frame(normal):
+    oriented = orient_normal_toward_camera(
+        normal,
+        surface_center=np.array([0.20, 0.04, 0.02]),
+        camera_position=np.array([0.10, 0.03, 0.30]),
+    )
+    np.testing.assert_allclose(oriented, [0.0, 0.0, 1.0])
+
+
+def test_visible_surface_center_uses_known_thickness():
+    first, second = np.meshgrid(
+        np.linspace(-DIMENSIONS[0] / 2, DIMENSIONS[0] / 2, 50),
+        np.linspace(-DIMENSIONS[1] / 2, DIMENSIONS[1] / 2, 30),
+    )
+    points = np.column_stack((
+        first.ravel(), second.ravel(), np.full(first.size, DIMENSIONS[2])
+    ))
+    center = visible_surface_box_center(
+        points, np.eye(3), DIMENSIONS[2], surface_percentile=90.0
+    )
+    np.testing.assert_allclose(
+        center, [0.0, 0.0, DIMENSIONS[2] / 2], atol=1e-6
+    )
+
+
+def test_visible_surface_center_is_stable_with_sparse_side_points():
+    top = _flat_duplo_points(0.0, 0.0)
+    center = visible_surface_box_center(
+        top, np.eye(3), DIMENSIONS[2], surface_percentile=90.0
+    )
+    assert center[2] == pytest.approx(DIMENSIONS[2] / 2, abs=1e-6)

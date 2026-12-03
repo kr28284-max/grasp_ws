@@ -294,6 +294,13 @@ class YoloSegPointCloudNode(Node):
             else self.camera_frame_id
         )
 
+        # String has no timestamp, so publish the class before its clouds.
+        # Otherwise the first cloud after a class change can be processed
+        # with the previous detection's geometry.
+        cls_msg = String()
+        cls_msg.data = cls_name
+        self.cls_pub.publish(cls_msg)
+
         self.publish_table_cloud(
             cloud_header,
             depth_img,
@@ -344,10 +351,6 @@ class YoloSegPointCloudNode(Node):
             reprojection_img
         )
         self.reprojection_pub.publish(reprojection_msg)
-
-        cls_msg = String()
-        cls_msg.data = cls_name
-        self.cls_pub.publish(cls_msg)
 
     def object_pose_cb(self, msg: PoseStamped):
         """Cache the object pose transformed to base_link for screen overlay."""
@@ -546,12 +549,13 @@ class YoloSegPointCloudNode(Node):
             empty_colors
         )
 
-        self.raw_cloud_pub.publish(empty_colored)
-        self.filtered_cloud_pub.publish(empty_colored)
-
+        # Clear the cached class before empty clouds reach pose estimation.
         cls_msg = String()
         cls_msg.data = ''
         self.cls_pub.publish(cls_msg)
+
+        self.raw_cloud_pub.publish(empty_colored)
+        self.filtered_cloud_pub.publish(empty_colored)
 
         image = color_img.copy()
         cv2.putText(

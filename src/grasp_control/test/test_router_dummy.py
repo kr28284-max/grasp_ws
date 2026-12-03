@@ -1,5 +1,6 @@
 """Integration test for the router's OpenMANIPULATOR NO branch."""
 
+import math
 import os
 from io import StringIO
 import threading
@@ -245,6 +246,98 @@ def test_infeasible_result_can_route_to_ur5_without_dummy(ros_graph):
     assert router.state == router.IDLE
 
 
+def test_ungraspable_object_yaw_routes_directly_to_ur5(ros_graph):
+    router, _dummy, probe = ros_graph
+    openmanipulator_requests = []
+    ur5_candidates = []
+    probe.create_subscription(
+        PoseStamped,
+        '/grasp/openmanipulator/execute',
+        openmanipulator_requests.append,
+        10,
+    )
+    probe.create_subscription(
+        GraspCandidate,
+        '/grasp/ur5/candidate',
+        ur5_candidates.append,
+        10,
+    )
+    time.sleep(0.2)
+
+    router.fallback_backend = 'ur5'
+    router.current_class = 'duplo_blue'
+    router.state = router.WAITING_POSE
+    object_pose = PoseStamped()
+    object_pose.header.stamp.sec = 21
+    object_pose.pose.position.x = 0.25
+    yaw = math.radians(60.0)
+    object_pose.pose.orientation.z = math.sin(yaw / 2.0)
+    object_pose.pose.orientation.w = math.cos(yaw / 2.0)
+    grasp_pose = PoseStamped()
+    grasp_pose.header.stamp.sec = 21
+    grasp_pose.pose.orientation.w = 1.0
+
+    router.object_pose_cb(object_pose)
+    router.candidate_cb(grasp_pose)
+
+    assert wait_for(lambda: len(ur5_candidates) == 1)
+    assert router.state == router.ROUTED_UR5
+    assert not openmanipulator_requests
+    assert ur5_candidates[0].object_class == 'duplo_blue'
+
+
+def test_graspable_object_yaw_keeps_openmanipulator_path(ros_graph):
+    router, _dummy, probe = ros_graph
+    openmanipulator_requests = []
+    ur5_candidates = []
+    probe.create_subscription(
+        PoseStamped,
+        '/grasp/openmanipulator/execute',
+        openmanipulator_requests.append,
+        10,
+    )
+    probe.create_subscription(
+        GraspCandidate,
+        '/grasp/ur5/candidate',
+        ur5_candidates.append,
+        10,
+    )
+    time.sleep(0.2)
+
+    router.fallback_backend = 'ur5'
+    router.current_class = 'duplo'
+    router.state = router.WAITING_POSE
+    object_pose = PoseStamped()
+    object_pose.header.stamp.sec = 22
+    object_pose.pose.position.x = 0.25
+    yaw = math.radians(20.0)
+    object_pose.pose.orientation.z = math.sin(yaw / 2.0)
+    object_pose.pose.orientation.w = math.cos(yaw / 2.0)
+    grasp_pose = PoseStamped()
+    grasp_pose.header.stamp.sec = 22
+    grasp_pose.pose.orientation.w = 1.0
+
+    router.object_pose_cb(object_pose)
+    router.candidate_cb(grasp_pose)
+
+    assert wait_for(lambda: len(openmanipulator_requests) == 1)
+    assert router.state == router.EXECUTING_OMX
+    assert not ur5_candidates
+
+
+@pytest.mark.parametrize(
+    ('object_yaw_deg', 'bearing_deg', 'expected_deg'),
+    [(60.0, 0.0, 60.0), (170.0, 0.0, 10.0), (-80.0, 20.0, 80.0)],
+)
+def test_direct_yaw_error_has_half_turn_symmetry(
+    object_yaw_deg, bearing_deg, expected_deg
+):
+    error = GraspRouterNode._symmetric_yaw_error(
+        math.radians(object_yaw_deg), math.radians(bearing_deg)
+    )
+    assert math.degrees(error) == pytest.approx(expected_deg)
+
+
 def test_candidate_rejects_timestamp_mismatched_object_pose(ros_graph):
     router, _dummy, _probe = ros_graph
     object_pose = PoseStamped()
@@ -296,6 +389,25 @@ def test_candidate_waits_for_delayed_matching_object_pose(ros_graph):
     assert router.pending_grasp_pose is None
     actual_x = router.active_candidate.object_pose.pose.position.x
     assert actual_x == pytest.approx(0.23)
+
+
+def test_stable_pose_timeout_holds_recognition_without_home(ros_graph):
+    router, _dummy, probe = ros_graph
+    home_messages = []
+    probe.create_subscription(
+        Bool, '/grasp/openmanipulator/home', home_messages.append, 10
+    )
+    time.sleep(0.2)
+
+    with router.lock:
+        router.state = router.WAITING_POSE
+        router.waiting_since = time.monotonic() - 2.0
+        router.candidate_timeout = 1.0
+    router.timeout_cb()
+
+    time.sleep(0.1)
+    assert router.state == router.IDLE
+    assert not home_messages
 
 
 def test_keyboard_menu_lists_manual_controls():
